@@ -24,7 +24,7 @@ const url = 'file:///' + path.resolve('dist/LUCH.html').replace(/\\/g, '/') + '?
 await page.goto(url, { waitUntil: 'load' });
 await page.waitForFunction(() => window.__LUCH__, null, { timeout: 30000 });
 await page.waitForTimeout(700);
-check('загружена версия 2.1', (await page.evaluate(() => window.__LUCH__.version)) === '2.1.0');
+check('загружена версия 2.2', (await page.evaluate(() => window.__LUCH__.version)) === '2.2.0');
 check('11 инструментов, включая узлы и контур', (await page.locator('.tool').count()) === 11);
 check('кнопки отмены и повтора подписаны', (await page.locator('#btn-undo').innerText()).includes('Отменить') && (await page.locator('#btn-redo').innerText()).includes('Повторить'));
 
@@ -235,6 +235,61 @@ await page.keyboard.press('Control+y');
 await page.waitForTimeout(300);
 const afterRedo = await page.evaluate(() => window.__LUCH__.doc.objects.length);
 check('undo/redo работают для импорта', beforeUndo === 1 && afterUndo === 0 && afterRedo === 1, JSON.stringify({ beforeUndo, afterUndo, afterRedo }));
+
+// ── Раскладка, CSV и трассировка ───────────────────────────
+await page.evaluate(() => {
+  const app = window.__LUCH__;
+  app.reset();
+  const first = app.addRect(20, 20, 30, 20);
+  const second = app.addRect(20, 20, 30, 20);
+  app.select([first, second]);
+  app.openNestDialog();
+});
+await page.waitForTimeout(300);
+await page.locator('#modal-root').getByRole('button', { name: 'Разложить' }).click();
+await page.waitForTimeout(500);
+const nested = await page.evaluate(() => window.__LUCH__.doc.objects.map((object) => [object.m[4], object.m[5]]));
+check('раскладка размещает детали без наложения', nested.length === 2 && nested[0][0] !== nested[1][0], JSON.stringify(nested));
+
+await page.evaluate(() => {
+  const app = window.__LUCH__;
+  app.reset();
+  const id = app.addText('{{name}} {{#}}', { x: 20, y: 20 });
+  app.select([id]);
+  app.openVariableDataDialog();
+});
+await page.waitForTimeout(300);
+await page.locator('#modal-root').getByRole('button', { name: 'Создать копии' }).click();
+await page.waitForTimeout(700);
+const texts = await page.evaluate(() => window.__LUCH__.doc.objects.map((object) => object.text));
+check('CSV создаёт копии с подстановкой полей', texts.includes('Иван 1') && texts.includes('Пётр 2'), JSON.stringify(texts));
+
+const png = await page.evaluate(() => {
+  const canvas = document.createElement('canvas');
+  canvas.width = 40;
+  canvas.height = 40;
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, 40, 40);
+  context.fillStyle = '#000';
+  context.fillRect(10, 10, 20, 20);
+  return canvas.toDataURL('image/png');
+});
+await page.evaluate(async (dataUrl) => {
+  const app = window.__LUCH__;
+  app.reset();
+  await app.addImage(dataUrl, 'квадрат');
+}, png);
+await page.waitForTimeout(300);
+await page.evaluate(() => {
+  const app = window.__LUCH__;
+  app.openTraceDialog(app.doc.objects[0]);
+});
+await page.waitForTimeout(300);
+await page.locator('#modal-root').getByRole('button', { name: 'Трассировать' }).click();
+await page.waitForTimeout(1200);
+const traced = await page.evaluate(() => window.__LUCH__.doc.objects.filter((object) => object.type === 'path').length);
+check('трассировка растра создаёт контур', traced === 1, `контуров: ${traced}`);
 
 // ── Демо и скриншоты ──────────────────────────────────────
 await page.evaluate(() => window.__LUCH__.createDemo());

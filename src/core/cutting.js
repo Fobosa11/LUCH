@@ -30,7 +30,7 @@ export function nearestNeighborOrder(items, start = [0, 0]) {
 
 export function nestGrid(objects, bedWidth, bedHeight, options = {}) {
   const gap = Math.max(0, Number(options.gap) || 3);
-  const rotations = options.rotations === false ? [0] : [0, 90, 180];
+  const rotations = Array.isArray(options.rotations) ? options.rotations : options.rotations === false ? [0] : [0, 90];
   const placed = [];
   let cursorX = gap;
   let cursorY = gap;
@@ -42,22 +42,23 @@ export function nestGrid(objects, bedWidth, bedHeight, options = {}) {
     let width = box.width;
     let height = box.height;
     let angle = 0;
-    if (width > bedWidth - 2 * gap && height <= bedWidth - 2 * gap) {
-      width = box.height;
-      height = box.width;
-      angle = 90;
-    }
+    let bestScore = Infinity;
     for (const candidate of rotations) {
       const rotated = candidate === 90 || candidate === 270;
       const candidateWidth = rotated ? box.height : box.width;
       const candidateHeight = rotated ? box.width : box.height;
-      if (candidateWidth <= bedWidth - 2 * gap && candidateHeight <= bedHeight - 2 * gap) {
-        if (candidateWidth < width || candidateHeight < height) {
-          width = candidateWidth;
-          height = candidateHeight;
-          angle = candidate;
-        }
+      if (candidateWidth > bedWidth - 2 * gap || candidateHeight > bedHeight - 2 * gap) continue;
+      // Для полочной раскладки важнее минимальная высота, затем ширина.
+      const score = candidateHeight * 10000 + candidateWidth;
+      if (score < bestScore) {
+        bestScore = score;
+        width = candidateWidth;
+        height = candidateHeight;
+        angle = candidate;
       }
+    }
+    if (!Number.isFinite(bestScore)) {
+      return { placed, overflow: (objects || []).length - placed.length, utilization: calculateUtilization(placed, bedWidth, bedHeight) };
     }
     if (cursorX + width + gap > bedWidth) {
       cursorX = gap;

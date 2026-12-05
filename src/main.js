@@ -44,7 +44,7 @@ import { importHpgl } from './core/hpgl.js';
 import { importEps } from './core/eps.js';
 import { offsetSubs } from './core/offset.js';
 import { booleanObjects } from './core/boolean.js';
-import { buildPlan, serializePlan, formatTime } from './core/gcode.js';
+import { buildPlan, serializePlan, formatTime, planBBox } from './core/gcode.js';
 import { rasterizeImageObject, rasterPreview, loadImage, IMAGE_PROFILES } from './core/image.js';
 import { pdfToImages, pdfPageCount, base64ToBytes, looksLikePdf } from './core/pdf.js';
 import { openModal, confirmDialog, toast, escapeHtml, anyModalOpen } from './dialogs.js';
@@ -52,6 +52,9 @@ import { LaserSerial } from './serial.js';
 import { createPowerSpeedCalibrationDoc, createKerfTestDoc } from './core/calibration.js';
 import { postprocessGcode, POSTPROCESSORS } from './core/postprocess.js';
 import { analyzeJobSafety } from './core/safety.js';
+import { nestGrid, calculateUtilization } from './core/cutting.js';
+import { parseCsv, expandTemplate } from './core/data.js';
+import { traceBinaryContours, simplifyContour } from './core/vectorize.js';
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -1588,19 +1591,6 @@ function drawPreview() {
   const start = worldToScreen(0, 0);
   ctx.save();
   ctx.setTransform(DPR * S.view.scale, 0, 0, -DPR * S.view.scale, DPR * S.view.ox, DPR * S.view.oy);
-  const thermal = S.preview.plan?.thermal;
-  if (thermal?.grid?.size && thermal.maxDose > 0) {
-    const cell = thermal.cellSize;
-    for (const [key, dose] of thermal.grid) {
-      const [cx, cy] = key.split(':').map(Number);
-      const ratio = Math.max(0, Math.min(1, dose / thermal.maxDose));
-      if (ratio < 0.08) continue;
-      const red = Math.round(255 * ratio);
-      const green = Math.round(220 * (1 - ratio));
-      ctx.fillStyle = `rgba(${red}, ${green}, 40, ${0.08 + ratio * 0.32})`;
-      ctx.fillRect(cx * cell, cy * cell, cell, cell);
-    }
-  }
   ctx.lineWidth = Math.max(0.12, 0.9 / S.view.scale);
   ctx.lineCap = 'round';
   for (const [layerId, path] of S.preview.dimPaths) {
@@ -1618,6 +1608,21 @@ function drawPreview() {
     ctx.stroke(path);
   }
   ctx.shadowBlur = 0;
+  // Тепловая карта поверх траекторий, иначе плотный растр её закрывает.
+  const thermal = S.preview.plan?.thermal;
+  if (thermal?.grid?.size && thermal.maxDose > 0) {
+    const cell = thermal.cellSize;
+    const doses = [...thermal.grid.values()].sort((a, b) => a - b);
+    const reference = doses[Math.floor(doses.length * 0.9)] || thermal.maxDose;
+    for (const [key, dose] of thermal.grid) {
+      const [cx, cy] = key.split(':').map(Number);
+      const ratio = Math.max(0, Math.min(1, dose / reference));
+      if (ratio < 0.05) continue;
+      const hue = Math.round(70 - 70 * ratio);
+      ctx.fillStyle = `hsla(${hue}, 100%, 52%, ${0.12 + ratio * 0.5})`;
+      ctx.fillRect(cx * cell, cy * cell, cell, cell);
+    }
+  }
   ctx.restore();
   resetTransform();
   const move = previewMoveAt(S.preview.time);
@@ -2446,8 +2451,8 @@ function renderToolOptions() {
   } else if (S.tool === 'offset') {
     html = `<div class="tool-opt-row dim">Выделите замкнутую фигуру и нажмите на неё — откроется наружный/внутренний контур</div>`;
   } else if (S.tool === 'select') {
-    const modeHint = S.transformMode === 'move' ? 'W — перенос' : S.transformMode === 'rotate' ? 'E — поворот' : S.transformMode === 'scale' ? 'R — масштаб' : 'W — перенос · E — поворот · R — масштаб';
-    html = `<div class="tool-opt-row dim">${modeHint} · Shift — добавить · Alt — без привязки</div>`;
+    const modeHint = S.transformMode === 'move' ? 'W — перенос' : S.transformMode === 'rotate' ? 'E — поворот' : S.transformMode === 'scale' ? 'R — масштаб' : 'W/E/R — перенос/поворот/масштаб';
+    html = `<div class="tool-opt-row dim">${modeHint}<br>Shift — добавить · Alt — без привязки</div>`;
   } else if (S.tool === 'pen') {
     html = `<div class="tool-opt-row dim">Клик — точка · Enter — готово · Esc — отмена</div>`;
   } else if (S.tool === 'text') {
@@ -2624,8 +2629,7 @@ function renderDocProperties(body) {
           <option value="grbl" ${S.doc.settings.protocol === 'grbl' ? 'selected' : ''}>GRBL / GRBL Laser</option>
           <option value="fluidnc" ${S.doc.settings.protocol === 'fluidnc' ? 'selected' : ''}>FluidNC / ESP3D</option>
           <option value="lasergrbl" ${S.doc.settings.protocol === 'lasergrbl' ? 'selected' : ''}>LaserGRBL совместимость</option>
-          <option value="marlin" ${S.doc.settings.protocol === 'marlin' ? 'selected' : ''}>Marlin</option>
-          <option value="ruida" ${S.doc.settings.protocol === 'ruida' ? 'selected' : ''}>Ruida/DSP</option>
+          <option value="marlin" ${S.doc.settings.protocol === 'marlin' ? 'selected' : ''}>Marlin (лазерный режим)</option>
         </select>
       </label>
       <div class="form-grid" style="margin-top:7px">
@@ -2693,7 +2697,7 @@ function renderDocProperties(body) {
     });
   });
   bindChange('#set-laser-mode', (value) => commitDoc('Режим лазера', () => { S.doc.settings.laserMode = value === 'M3' ? 'M3' : 'M4'; }));
-  bindChange('#set-protocol', (value) => commitDoc('Постпроцессор', () => { S.doc.settings.protocol = ['grbl', 'fluidnc', 'lasergrbl', 'marlin', 'ruida'].includes(value) ? value : 'grbl'; }));
+  bindChange('#set-protocol', (value) => commitDoc('Постпроцессор', () => { S.doc.settings.protocol = ['grbl', 'fluidnc', 'lasergrbl', 'marlin'].includes(value) ? value : 'grbl'; }));
   bindChange('#set-machine-name', (value) => commitDoc('Профиль станка', () => { S.doc.settings.machineName = String(value || 'GRBL станок').trim().slice(0, 80); }));
   bindChange('#set-feed-x', (value) => commitDoc('Max feed X', () => { S.doc.settings.maxFeedX = clamp(numberValue(value, 3000), 1, 30000); }));
   bindChange('#set-feed-y', (value) => commitDoc('Max feed Y', () => { S.doc.settings.maxFeedY = clamp(numberValue(value, 3000), 1, 30000); }));
@@ -2749,6 +2753,7 @@ function renderObjectProperties(body, object) {
         </select>
       </label>
       <button id="btn-text-outline" class="btn ghost" style="width:100%;margin-top:7px">Преобразовать в контур</button>
+      <button id="btn-variable-data" class="btn ghost" style="width:100%;margin-top:6px">Переменные данные (CSV)…</button>
     </div>`;
   } else if (object.type === 'image') {
     const profile = IMAGE_PROFILES.find((entry) => entry.id === object.imgMode) || IMAGE_PROFILES[0];
@@ -2785,6 +2790,7 @@ function renderObjectProperties(body, object) {
       </div>
       <label class="check" style="margin-top:8px"><input id="img-invert" type="checkbox" ${object.invert ? 'checked' : ''}> Инвертировать</label>
       <button id="btn-preview-raster" class="btn ghost" style="width:100%;margin-top:8px">${icon('image', 13)} Предпросмотр растра</button>
+      <button id="btn-trace-raster" class="btn ghost" style="width:100%;margin-top:6px">${icon('pen', 13)} Трассировать в контур</button>
       <div class="tiny dim" style="margin-top:6px">Шаг строк берётся из параметра «Интервал заливки» слоя. Для фото используйте слой-заливку.</div>
     </div>`;
   }
@@ -2925,6 +2931,7 @@ function renderObjectProperties(body, object) {
   if (object.type === 'text') {
     on($('#btn-edit-text'), 'click', () => openTextDialog(object));
     on($('#btn-text-outline'), 'click', () => convertTextToPath(object));
+    on($('#btn-variable-data'), 'click', openVariableDataDialog);
     bindChange('#text-size', (value) => updateTextProperties(object, { fontSize: Math.max(0.5, numberValue(value, object.fontSize)) }));
     bindChange('#text-spacing', (value) => updateTextProperties(object, { letterSpacing: numberValue(value, 0) }));
     bindChange('#text-align', (value) => updateTextProperties(object, { align: value }));
@@ -2940,6 +2947,7 @@ function renderObjectProperties(body, object) {
     bindImageRange('#img-gamma', '#img-gamma-num', 'Гамма', (value) => { object.imgGamma = value; }, 0.3, 2.5, 0.05);
     $('#img-invert')?.addEventListener('change', (event) => commitDoc('Инверсия', () => { object.invert = event.target.checked; }));
     on($('#btn-preview-raster'), 'click', () => openRasterPreview(object));
+    on($('#btn-trace-raster'), 'click', () => openTraceDialog(object));
   }
 }
 
@@ -3008,6 +3016,7 @@ function renderMultiProperties(body) {
       <div class="card-title">Действия</div>
       <div class="btn-grid">
         <button id="multi-array" class="btn ghost">Массив…</button>
+        <button id="multi-nest" class="btn ghost">Разложить</button>
         <button id="multi-flip-h" class="btn ghost">Отразить H</button>
         <button id="multi-flip-v" class="btn ghost">Отразить V</button>
         <button id="multi-center" class="btn ghost">В центр стола</button>
@@ -3031,6 +3040,7 @@ function renderMultiProperties(body) {
   on($('#multi-merge'), 'click', mergeSelectedObjects);
   on($('#multi-offset'), 'click', () => openOffsetDialog());
   on($('#multi-array'), 'click', openArrayDialog);
+  on($('#multi-nest'), 'click', openNestDialog);
   on($('#multi-flip-h'), 'click', () => flipSelection('h'));
   on($('#multi-flip-v'), 'click', () => flipSelection('v'));
   on($('#multi-center'), 'click', centerSelection);
@@ -3091,6 +3101,7 @@ function renderLayerEditor(body) {
         <input id="layer-overscan-range" type="range" min="0" max="10" step="0.1" value="${layer.overscan ?? 0}">
         <input id="layer-overscan" type="number" min="0" max="10" step="0.1" value="${layer.overscan ?? 0}">
       </div>
+      <div class="tiny dim">0 = авто для растра (по ускорению и задержке лазера)</div>
       <div class="range-row">
         <label>Kerf</label>
         <input id="layer-kerf-range" type="range" min="0" max="0.5" step="0.01" value="${layer.kerf ?? 0}">
@@ -3105,8 +3116,13 @@ function renderLayerEditor(body) {
       </label>
       <div class="range-row" style="margin-top:7px">
         <label>Мощность в углу, %</label>
-        <input id="layer-corner-range" type="range" min="0" max="100" step="1" value="${layer.cornerPower ?? 30}">
-        <input id="layer-corner" type="number" min="0" max="100" step="1" value="${layer.cornerPower ?? 30}">
+        <input id="layer-corner-range" type="range" min="0" max="100" step="1" value="${layer.cornerPower ?? 80}">
+        <input id="layer-corner" type="number" min="0" max="100" step="1" value="${layer.cornerPower ?? 80}">
+      </div>
+      <div class="range-row">
+        <label>Длина угла, мм</label>
+        <input id="layer-corner-length-range" type="range" min="0.1" max="5" step="0.1" value="${layer.cornerLength ?? 0.6}">
+        <input id="layer-corner-length" type="number" min="0.1" max="5" step="0.1" value="${layer.cornerLength ?? 0.6}">
       </div>
       <div class="tiny dim" style="margin-top:6px">Kerf смещает внешние контуры наружу и отверстия внутрь. Overscan задаёт выезд для растра в мм.</div>
     </div>
@@ -3197,6 +3213,7 @@ function renderLayerEditor(body) {
   bindLiveRange('#layer-overscan-range', '#layer-overscan', (value) => clamp(numberValue(value, 0), 0, 10), (value) => { layer.overscan = value; }, 'Overscan');
   bindLiveRange('#layer-kerf-range', '#layer-kerf', (value) => clamp(numberValue(value, 0), 0, 0.5), (value) => { layer.kerf = value; }, 'Kerf');
   bindLiveRange('#layer-corner-range', '#layer-corner', (value) => clamp(Math.round(numberValue(value, 30)), 0, 100), (value) => { layer.cornerPower = value; }, 'Мощность в углу');
+  bindLiveRange('#layer-corner-length-range', '#layer-corner-length', (value) => clamp(numberValue(value, 0.6), 0.1, 5), (value) => { layer.cornerLength = value; }, 'Длина угла');
   bindLiveRange('#layer-tabs-count-range', '#layer-tabs-count', (value) => clamp(Math.round(numberValue(value, 3)), 2, 6), (value) => { layer.tabsCount = value; }, 'Количество перемычек');
   bindLiveRange('#layer-tabs-width-range', '#layer-tabs-width', (value) => clamp(numberValue(value, 1), 0.2, 3), (value) => { layer.tabsWidth = value; }, 'Ширина перемычки');
   on($('#layer-tabs'), 'change', (event) => commitDoc('Перемычки', () => { layer.tabsEnabled = event.target.checked; }));
@@ -3543,6 +3560,150 @@ async function openRasterPreview(object) {
   }
 }
 
+async function openCameraDialog() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    toast('Камера недоступна', 'error', 'Нужен браузер/Electron с поддержкой getUserMedia.');
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+  } catch (error) {
+    toast('Не удалось открыть камеру', 'error', error.message);
+    return;
+  }
+  const body = document.createElement('div');
+  body.innerHTML = `<video id="camera-video" autoplay playsinline style="width:100%;border-radius:8px;background:#000"></video>
+    <div class="dialog-note">Снимок будет добавлен как обычное изображение. Для точного совмещения со столом используйте маркеры и калибровку объектива — это отдельный этап.</div>`;
+  const modal = openModal({
+    title: 'Снимок с камеры',
+    body,
+    wide: true,
+    buttons: [
+      { label: 'Отмена', kind: 'ghost', onClick: () => true },
+      {
+        label: 'Снять кадр',
+        kind: 'accent',
+        onClick: async ({ body: content }) => {
+          const video = content.querySelector('#camera-video');
+          if (!video.videoWidth) {
+            toast('Кадр ещё не готов', 'error');
+            return false;
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          canvas.getContext('2d').drawImage(video, 0, 0);
+          stream.getTracks().forEach((track) => track.stop());
+          await addImageData(canvas.toDataURL('image/png'), 'Камера', null);
+        },
+      },
+    ],
+    onMount: ({ body: content }) => {
+      const video = content.querySelector('#camera-video');
+      video.srcObject = stream;
+      video.play().catch(() => {});
+    },
+    onClose: () => stream.getTracks().forEach((track) => track.stop()),
+  });
+  return modal;
+}
+
+async function openTraceDialog(object) {
+  const layer = layerById(object.layerId) || activeLayer();
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <p>Растр будет обведён по границам чёрного. Это контурная трассировка, не «центральная линия».</p>
+    <div class="range-row">
+      <label>Порог</label>
+      <input id="trace-threshold-range" type="range" min="0" max="255" step="1" value="${object.threshold || 128}">
+      <input id="trace-threshold" type="number" min="0" max="255" step="1" value="${object.threshold || 128}">
+    </div>
+    <div class="form-grid" style="margin-top:8px">
+      <label class="field"><span>Упрощение, мм</span><input id="trace-simplify" type="number" min="0.05" max="5" step="0.05" value="0.25"></label>
+      <label class="field"><span>Макс. размер, px</span><input id="trace-size" type="number" min="100" max="2400" step="50" value="1200"></label>
+    </div>
+    <label class="check" style="margin-top:8px"><input id="trace-invert" type="checkbox" ${object.invert ? 'checked' : ''}> Инвертировать</label>
+    <label class="check"><input id="trace-hide" type="checkbox" checked> Скрыть исходное изображение</label>
+    <div class="dialog-note">Создаётся один объект с замкнутыми контурами на текущем слое. Проверьте результат в узловом редакторе.</div>`;
+  openModal({
+    title: 'Трассировка изображения',
+    body,
+    buttons: [
+      { label: 'Отмена', kind: 'ghost' },
+      {
+        label: 'Трассировать',
+        kind: 'accent',
+        onClick: async ({ body: content }) => {
+          try {
+            const threshold = clamp(Math.round(numberValue(content.querySelector('#trace-threshold').value, 128)), 0, 255);
+            const simplifyMm = clamp(numberValue(content.querySelector('#trace-simplify').value, 0.25), 0.05, 5);
+            const maxSize = clamp(Math.round(numberValue(content.querySelector('#trace-size').value, 1200)), 100, 2400);
+            const img = await loadImage(object.src);
+            const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+            const width = Math.max(2, Math.round(img.width * scale));
+            const height = Math.max(2, Math.round(img.height * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(img, 0, 0, width, height);
+            const pixels = ctx.getImageData(0, 0, width, height).data;
+            const pxPerMm = width / Math.max(0.01, object.w);
+            const contours = traceBinaryContours(width, height, pixels, {
+              threshold,
+              invert: content.querySelector('#trace-invert').checked,
+              simplify: Math.max(0.3, simplifyMm * pxPerMm),
+            });
+            if (!contours.length) {
+              toast('Контуры не найдены', 'error', 'Попробуйте другой порог или инвертирование.');
+              return false;
+            }
+            const subs = [];
+            for (const contour of contours) {
+              const pts = contour.map(([x, y]) => {
+                const localX = (x / width) * object.w;
+                const localY = object.h - (y / height) * object.h;
+                return apply(object.m, localX, localY);
+              });
+              if (pts.length >= 4) subs.push({ closed: true, pts });
+            }
+            if (!subs.length) {
+              toast('Контуры слишком короткие', 'error');
+              return false;
+            }
+            const before = cloneDoc();
+            const traced = createPathObject({
+              subs,
+              layerId: layer.id,
+              name: `${object.name} · трассировка`,
+              matrix: IDENTITY,
+            });
+            if (content.querySelector('#trace-hide').checked) object.hidden = true;
+            S.doc.objects.push(traced);
+            S.selection = [traced.id];
+            pushUndo(before, 'Трассировка растра');
+            afterChange();
+            toast('Трассировка готова', 'ok', `Контуров: ${subs.length}`);
+          } catch (error) {
+            toast('Не удалось трассировать', 'error', error.message);
+            return false;
+          }
+        },
+      },
+    ],
+    onMount: ({ body: content }) => {
+      const range = content.querySelector('#trace-threshold-range');
+      const number = content.querySelector('#trace-threshold');
+      range.addEventListener('input', () => { number.value = range.value; });
+      number.addEventListener('input', () => { range.value = number.value; });
+    },
+  });
+}
+
+
 function alignSelection(kind) {
   const objects = selectedObjects();
   if (objects.length < 2) return;
@@ -3638,6 +3799,154 @@ function doBoolean(operation) {
     S.selection = [newObject.id];
   });
   toast(`${names[operation]}: готово`, 'ok', `${result.subs.length} контуров`);
+}
+
+function openNestDialog() {
+  const selected = selectedObjects();
+  const objects = (selected.length ? selected : S.doc.objects).filter((object) => !object.hidden && !object.locked);
+  if (!objects.length) {
+    toast('Нет объектов для раскладки', 'info');
+    return;
+  }
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <p>Раскладка по сетке с поворотом на 90°. Это не промышленный no-fit-polygon nesting, но заметно экономит лист для наборов деталей.</p>
+    <div class="form-grid">
+      <label class="field"><span>Зазор, мм</span><input id="nest-gap" type="number" min="0" max="50" step="0.5" value="3"></label>
+      <label class="field"><span>Объектов</span><div class="chip" style="border-radius:7px;padding:6px 8px">${objects.length}</div></label>
+    </div>
+    <label class="check" style="margin-top:9px"><input id="nest-rotate" type="checkbox" checked> Разрешить поворот на 90°</label>
+    <div class="dialog-note">Будут перемещены ${selected.length ? 'выделенные объекты' : 'все объекты макета'}. Не поместившиеся останутся на месте, в отчёте будет предупреждение.</div>`;
+  openModal({
+    title: 'Разложить на столе',
+    body,
+    buttons: [
+      { label: 'Отмена', kind: 'ghost' },
+      {
+        label: 'Разложить',
+        kind: 'accent',
+        onClick: ({ body: content }) => {
+          const gap = clamp(numberValue(content.querySelector('#nest-gap').value, 3), 0, 50);
+          const rotate = content.querySelector('#nest-rotate').checked;
+          const result = nestGrid(objects, S.doc.w, S.doc.h, { gap, rotations: rotate ? [0, 90] : [0] });
+          if (!result.placed.length) {
+            toast('Не удалось разложить объекты', 'error', 'Возможно, деталь больше стола.');
+            return false;
+          }
+          const before = cloneDoc();
+          for (const placed of result.placed) {
+            const object = placed.object;
+            const box = objectBBox(object);
+            if (!box) continue;
+            if (placed.angle) {
+              object.m = multiply(rotation(placed.angle, box.cx, box.cy), object.m);
+            }
+            const nextBox = objectBBox(object);
+            if (!nextBox) continue;
+            object.m = multiply(
+              translation(placed.bbox.minX - nextBox.minX, placed.bbox.minY - nextBox.minY),
+              object.m,
+            );
+          }
+          pushUndo(before, 'Раскладка на столе');
+          afterChange();
+          toast('Раскладка готова', result.overflow ? 'error' : 'ok', `Заполнение стола: ${Math.round(result.utilization * 100)}%${result.overflow ? ` · не поместилось: ${result.overflow}` : ''}`);
+        },
+      },
+    ],
+  });
+}
+
+function openVariableDataDialog() {
+  const templateObject = selectedObjects().find((object) => object.type === 'text');
+  if (!templateObject) {
+    toast('Выделите текстовый объект-шаблон', 'info', 'Используйте {{Поле}} или {{#}} для нумерации.');
+    return;
+  }
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <p>CSV с заголовками. В тексте подставляются <code>{{Поле}}</code>, а <code>{{#}}</code> или <code>{{#3}}</code> — номер строки.</p>
+    <label class="field"><span>CSV (разделитель — запятая)</span><textarea id="data-csv" rows="7" placeholder="name,serial\nИван,001\nПётр,002">${escapeHtml('name,serial\nИван,001\nПётр,002')}</textarea></label>
+    <div class="form-grid" style="margin-top:8px">
+      <label class="field"><span>Шаг X, мм</span><input id="data-step-x" type="number" step="1" value="30"></label>
+      <label class="field"><span>Шаг Y, мм</span><input id="data-step-y" type="number" step="1" value="15"></label>
+      <label class="field"><span>Колонок</span><input id="data-cols" type="number" min="1" max="20" value="1"></label>
+      <label class="field"><span>Строк</span><div class="chip" style="border-radius:7px;padding:6px 8px" id="data-count">—</div></label>
+    </div>
+    <label class="check" style="margin-top:8px"><input id="data-hide-template" type="checkbox"> Скрыть исходный шаблон</label>
+    <div class="dialog-note">Объект-шаблон: «${escapeHtml(templateObject.text.slice(0, 60))}». Будет создано до 200 копий.</div>`;
+  openModal({
+    title: 'Переменные данные из CSV',
+    body,
+    wide: true,
+    focus: '#data-csv',
+    buttons: [
+      { label: 'Отмена', kind: 'ghost' },
+      {
+        label: 'Создать копии',
+        kind: 'accent',
+        onClick: ({ body: content }) => {
+          const rows = parseCsv(content.querySelector('#data-csv').value);
+          if (!rows.length) {
+            toast('CSV пуст или без заголовков', 'error');
+            return false;
+          }
+          if (rows.length > 200) {
+            toast('Слишком много строк', 'error', 'Максимум 200.');
+            return false;
+          }
+          const stepX = numberValue(content.querySelector('#data-step-x').value, 30);
+          const stepY = numberValue(content.querySelector('#data-step-y').value, 15);
+          const cols = clamp(Math.round(numberValue(content.querySelector('#data-cols').value, 1)), 1, 20);
+          const hideTemplate = content.querySelector('#data-hide-template').checked;
+          const templateBox = objectBBox(templateObject);
+          if (!templateBox) return false;
+          const before = cloneDoc();
+          const created = [];
+          const layer = layerById(templateObject.layerId) || activeLayer();
+          rows.forEach((row, index) => {
+            const text = expandTemplate(templateObject.text, row, index);
+            const rendered = renderText(text, {
+              size: templateObject.fontSize,
+              letterSpacing: templateObject.letterSpacing,
+              align: templateObject.align,
+            });
+            if (!rendered.subs.length) return;
+            const col = index % cols;
+            const line = Math.floor(index / cols);
+            const object = createTextObject({
+              text,
+              layerId: layer.id,
+              size: templateObject.fontSize,
+              letterSpacing: templateObject.letterSpacing,
+              align: templateObject.align,
+              subs: rendered.subs,
+              width: rendered.width,
+              height: rendered.height,
+              matrix: translation(templateBox.minX + col * stepX, templateBox.minY - line * stepY),
+              name: text.slice(0, 32),
+            });
+            created.push(object);
+          });
+          if (!created.length) return false;
+          if (hideTemplate) templateObject.hidden = true;
+          S.doc.objects.push(...created);
+          S.selection = created.map((object) => object.id);
+          pushUndo(before, 'Переменные данные');
+          afterChange();
+          toast(`Создано: ${created.length}`, 'ok', 'Шаблон: {{Поле}} / {{#}}');
+        },
+      },
+    ],
+    onMount: ({ body: content }) => {
+      const updateCount = () => {
+        const rows = parseCsv(content.querySelector('#data-csv').value);
+        content.querySelector('#data-count').textContent = String(rows.length);
+      };
+      content.querySelector('#data-csv').addEventListener('input', updateCount);
+      updateCount();
+    },
+  });
 }
 
 function openArrayDialog() {
@@ -4010,7 +4319,7 @@ function openAbout() {
     body: `
       <div style="display:flex;gap:14px;align-items:center;margin-bottom:12px">
         <span>${LOGO}</span>
-        <div><div style="font-size:16px;font-weight:600">LUCH 2.1</div><div class="dim tiny">бесплатный редактор для лазерной резки и гравировки</div></div>
+        <div><div style="font-size:16px;font-weight:600">LUCH 2.2</div><div class="dim tiny">бесплатный редактор для лазерной резки и гравировки</div></div>
       </div>
       <p>Локальное приложение для подготовки макетов и G-code под GRBL-станки. Без подписки и облака: все файлы остаются на компьютере.</p>
       <p class="tiny dim">Поддерживается импорт SVG, DXF и растровых изображений; слои с мощностью, скоростью, проходами и заливкой; булевы операции; предпросмотр; отправка по Web Serial.</p>
@@ -4088,6 +4397,7 @@ function fileMenuItems() {
     { label: 'Импорт SVG/SVGZ…', icon: 'import', action: importSvgFile },
     { label: 'Импорт DXF…', icon: 'import', action: importDxfFile },
     { label: 'Импорт PDF (растр)…', icon: 'import', action: importAnyFile },
+    { label: 'Снимок с камеры…', icon: 'image', action: openCameraDialog },
     { label: 'Изображение…', icon: 'image', action: () => importImageAt(null) },
     { separator: true },
     { label: 'Сохранить проект', shortcut: 'Ctrl+S', icon: 'save', action: () => saveProject() },
@@ -4114,6 +4424,8 @@ function editMenuItems() {
     { label: 'Снять выделение', shortcut: 'Esc', disabled: !S.selection.length, action: clearSelection },
     { separator: true },
     { label: 'Массив копий…', icon: 'array', disabled: !S.selection.length, action: openArrayDialog },
+    { label: 'Разложить на столе…', icon: 'grid', disabled: !S.doc.objects.length, action: openNestDialog },
+    { label: 'Переменные данные…', icon: 'type', disabled: !S.selection.length, action: openVariableDataDialog },
     { label: 'Разбить на контуры', icon: 'split', disabled: !S.selection.length, action: () => splitObjectsToContours() },
     { label: 'Наружный / внутренний контур…', icon: 'offset', disabled: !S.selection.length, action: openOffsetDialog },
     { label: 'Правка узлов', icon: 'nodes', disabled: S.selection.length !== 1, action: () => setTool('node') },
@@ -4155,6 +4467,7 @@ function openImportMenu(anchor) {
     { label: 'HPGL / PLT…', icon: 'import', action: importAnyFile },
     { label: 'PDF / AI…', icon: 'import', action: importAnyFile },
     { label: 'EPS…', icon: 'import', action: importAnyFile },
+    { label: 'Снимок с камеры…', icon: 'image', action: openCameraDialog },
     { label: 'Изображение…', icon: 'image', action: () => importImageAt(null) },
     { separator: true },
     { label: 'Проект LUCH…', icon: 'folder', action: openProjectFile },
@@ -5200,7 +5513,7 @@ async function sendProgramToDevice() {
       header: S.doc.settings.postHeader,
       footer: S.doc.settings.postFooter,
     });
-    const safety = analyzeJobSafety(plan, S.doc);
+    const safety = analyzeJobSafety(plan, S.doc, { bbox: planBBox(plan) });
     const warningHtml = safety.warnings.length
       ? `<div class="dialog-note" style="border-color:var(--warn,#d97706);color:var(--warn,#d97706)">${safety.warnings.map((warning) => escapeHtml(warning)).join('<br>')}</div>`
       : '<div class="dialog-note">Проверки безопасности: ошибок не обнаружено.</div>';
@@ -5222,6 +5535,7 @@ async function sendProgramToDevice() {
           kind: 'accent',
           onClick: () => {
             S.deviceBusy = true;
+            serial.setCharacterWindow(S.doc.settings.characterWindow);
             serial
               .sendProgram(text)
               .then(() => {
@@ -5850,7 +6164,7 @@ function initialize() {
   }
   document.title = `${S.doc.name || 'Новый макет'} — LUCH`;
   window.__LUCH__ = {
-    version: '2.1.0',
+    version: '2.2.0',
     state: S,
     get doc() {
       return S.doc;
@@ -5912,6 +6226,11 @@ function initialize() {
     addLayer,
     setActiveLayer,
     addImage: (dataUrl, name = 'test.png') => addImageData(dataUrl, name, null),
+    openNestDialog,
+    openVariableDataDialog,
+    openTraceDialog,
+    openCameraDialog,
+    openCalibrationDialog,
     screenOf: (x, y) => worldToScreen(x, y),
     worldOf: (x, y) => screenToWorld(x, y),
   };

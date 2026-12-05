@@ -9,50 +9,77 @@ export function createPowerSpeedCalibrationDoc(options = {}) {
   doc.name = 'Калибровка мощность × скорость';
   doc.w = Math.max(300, 45 + powerValues.length * 28);
   doc.h = Math.max(200, 45 + speedValues.length * 24);
-  doc.layers = [{
-    id: 'calibration_cut',
-    name: 'Калибровка',
-    color: '#FF4D4D',
+  doc.layers = [];
+  const palette = ['#FF4D4D', '#FF8A3D', '#FFD24D', '#54D98C', '#5AD1FF', '#4DA3FF', '#C77DFF', '#FF6FAE'];
+
+  for (let row = 0; row < speedValues.length; row++) {
+    for (let col = 0; col < powerValues.length; col++) {
+      const power = powerValues[col];
+      const speed = speedValues[row];
+      const layer = {
+        id: `cal_p${power}_s${speed}`,
+        name: `P${power}% S${speed}`,
+        color: palette[(row * powerValues.length + col) % palette.length],
+        mode: 'line',
+        speed,
+        power,
+        passes: 1,
+        interval: 0.1,
+        angle: 0,
+        outline: false,
+        kerf: 0,
+        kerfMode: 'none',
+        overscan: 0,
+        cornerPower: 100,
+        cornerLength: 0.6,
+        visible: true,
+        output: true,
+        note: 'Калибровочная ячейка',
+      };
+      doc.layers.push(layer);
+      const x = 20 + col * 28;
+      const y = 20 + row * 24;
+      doc.objects.push(createPathObject({
+        subs: rectangle(20, 16).subs,
+        layerId: layer.id,
+        name: `P${power} S${speed}`,
+        matrix: [1, 0, 0, 1, x, y],
+      }));
+    }
+  }
+
+  const labelLayer = {
+    id: 'cal_labels',
+    name: 'Подписи',
+    color: '#FFFFFF',
     mode: 'line',
-    speed: 300,
-    power: 100,
+    speed: 3000,
+    power: 12,
     passes: 1,
     interval: 0.1,
     angle: 0,
     outline: false,
     kerf: 0,
-    kerfMode: 'compensation',
+    kerfMode: 'none',
     overscan: 0,
-    cornerPower: 30,
+    cornerPower: 100,
+    cornerLength: 0.6,
     visible: true,
     output: true,
-  }];
-
-  for (let row = 0; row < speedValues.length; row++) {
-    for (let col = 0; col < powerValues.length; col++) {
-      const x = 20 + col * 28;
-      const y = 20 + row * 24;
-      const obj = createPathObject({
-        subs: rectangle(20, 16).subs,
-        layerId: doc.layers[0].id,
-        name: `P${powerValues[col]} S${speedValues[row]}`,
-        matrix: [1, 0, 0, 1, x, y],
-      });
-      doc.objects.push(obj);
-    }
-  }
-
+    note: '',
+  };
+  doc.layers.push(labelLayer);
   const title = renderText('LUCH POWER x SPEED', { size: 8 });
   doc.objects.push(createTextObject({
     text: 'LUCH POWER x SPEED',
-    layerId: doc.layers[0].id,
+    layerId: labelLayer.id,
     size: 8,
     subs: title.subs,
     width: title.width,
     height: title.height,
     matrix: [1, 0, 0, 1, 20, doc.h - 18],
   }));
-  doc.calibration = { powerValues, speedValues };
+  doc.calibration = { powerValues, speedValues, cells: powerValues.length * speedValues.length };
   return doc;
 }
 

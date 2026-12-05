@@ -11,13 +11,12 @@ export class LaserSerial {
     this.connected = false;
     this.closing = false;
     this.pollTimer = null;
-    this.outstandingBytes = 0;
-    this.inFlight = [];
     this.queue = [];
     this.outstanding = 0;
     this.outstandingBytes = 0;
     this.inFlight = [];
-    this.window = 3;
+    // GRBL имеет 128-байтовый RX-буфер; держим запас.
+    this.window = 120;
     this.total = 0;
     this.sent = 0;
     this.pumping = false;
@@ -30,6 +29,10 @@ export class LaserSerial {
 
   get supported() {
     return typeof navigator !== 'undefined' && 'serial' in navigator;
+  }
+
+  setCharacterWindow(bytes) {
+    this.window = Math.max(32, Math.min(127, Math.round(Number(bytes) || 120)));
   }
 
   log(kind, text) {
@@ -219,6 +222,8 @@ export class LaserSerial {
       .map((line) => line.split(';')[0].trim())
       .filter((line) => line && !line.startsWith(';'));
     if (!lines.length) throw new Error('Пустая программа');
+    const tooLong = lines.find((line) => this.encoder.encode(`${line}\n`).length > this.window);
+    if (tooLong) throw new Error(`Строка G-code длиннее RX-буфера GRBL (${this.window} байт): ${tooLong.slice(0, 60)}…`);
     this.queue = lines;
     this.total = lines.length;
     this.sent = 0;

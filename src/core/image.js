@@ -259,6 +259,7 @@ export async function rasterizeImageObject(object, layer, doc, options = {}) {
   const binary = material !== null;
 
   for (let py = 0; py < height; py += rowStep) {
+    const rowStartIndex = moves.length;
     const yLocal = object.h - ((py + 0.5) / height) * object.h;
     let runStart = -1;
     let runPower = 0;
@@ -289,7 +290,7 @@ export async function rasterizeImageObject(object, layer, doc, options = {}) {
           if (x2 - x1 > 0.015) {
             const [wx1, wy1] = apply(object.m, x1, yLocal);
             const [wx2, wy2] = apply(object.m, x2, yLocal);
-            moves.push({ x0: wx1, y0: wy1, x1: wx2, y1: wy2, on: true, s: Math.round((runPower / 100) * maxS) });
+            moves.push({ x0: wx1, y0: wy1, x1: wx2, y1: wy2, on: true, s: Math.round((runPower / 100) * maxS), row: py });
           }
           runStart = -1;
           runPower = 0;
@@ -301,6 +302,10 @@ export async function rasterizeImageObject(object, layer, doc, options = {}) {
           runPower = power;
         }
       }
+    }
+    if (moves.length > rowStartIndex) {
+      moves[rowStartIndex].edgeStart = true;
+      moves[moves.length - 1].edgeEnd = true;
     }
   }
 

@@ -4,7 +4,7 @@ import { bboxOfSubs, groupRings, pointInRing } from '../src/core/geometry.js';
 import { fillPolygons } from '../src/core/fill.js';
 import { renderText } from '../src/core/text.js';
 import { booleanObjects } from '../src/core/boolean.js';
-import { buildPlan, serializePlan, computeStats, planBBox, buildThermalMap } from '../src/core/gcode.js';
+import { buildPlan, serializePlan, computeStats, planBBox, buildThermalMap, applyKerfToClosedSubs } from '../src/core/gcode.js';
 import { createDoc, createPathObject, serializeProject, parseProject, exportSvg, defaultLayers } from '../src/core/project.js';
 import { applyMaterialToLayer, MATERIALS } from '../src/core/materials.js';
 import { offsetSubs } from '../src/core/offset.js';
@@ -14,13 +14,14 @@ import { ensureCurve, smoothAnchors, flattenSub, splitCurveSegment } from '../sr
 import { createPowerSpeedCalibrationDoc, createKerfTestDoc } from '../src/core/calibration.js';
 import { createTabs, nestGrid, calculateUtilization, nearestNeighborOrder } from '../src/core/cutting.js';
 import { parseCsv, expandTemplate } from '../src/core/data.js';
-import { traceBinaryCenterline } from '../src/core/vectorize.js';
+import { traceBinaryContours } from '../src/core/vectorize.js';
 import { fitAffineHomography, transformCameraPoint } from '../src/core/camera.js';
 import { buildFocusMap, interpolateFocusZ, rotaryAxisGcode } from '../src/core/zaxis.js';
 import { postprocessGcode, POSTPROCESSORS } from '../src/core/postprocess.js';
 import { SpatialIndex, chunkGcode } from '../src/core/performance.js';
 import { createPluginApi } from '../src/core/plugins.js';
 import { analyzeJobSafety, calculateJobCost } from '../src/core/safety.js';
+import { LaserSerial } from '../src/serial.js';
 
 let passed = 0;
 let failed = 0;
@@ -161,10 +162,59 @@ function demoDoc() {
 test('план режет прямоугольник за 2 прохода', () => {
   const doc = demoDoc();
   const plan = buildPlan(doc);
-  assert.equal(plan.stats.cutCount, 8, `резы: ${plan.stats.cutCount}`);
+  const passes = new Set(plan.moves.filter((move) => move.on).map((move) => move.pass));
+  assert.ok(plan.stats.cutCount >= 8, `резы: ${plan.stats.cutCount}`);
+  assert.deepEqual([...passes].sort(), [1, 2]);
   assert.ok(plan.stats.cutLength > 200);
   assert.ok(plan.stats.seconds > 0);
 });
+test('kerf расширяет наружный контур и сжимает отверстие', () => {
+  const outer = rectangle(40, 20).subs[0];
+  const hole = rectangle(10, 10).subs[0];
+  hole.pts = hole.pts.map(([x, y]) => [x - 5 + 20, y - 5 + 10]);
+  const result = applyKerfToClosedSubs([outer, hole], 0.4);
+  assert.equal(result.length, 2);
+  const boxes = result.map((subpath) => bboxOfSubs([subpath]));
+  const outerBox = boxes.find((box) => box.width > 15);
+  const holeBox = boxes.find((box) => box.width <= 15);
+  assert.ok(outerBox.width > 40 && outerBox.height > 20, JSON.stringify(outerBox));
+  assert.ok(holeBox.width < 10 && holeBox.height < 10, JSON.stringify(holeBox));
+});
+test('угловая компенсация делит сегмент и снижает мощность', () => {
+  const doc = demoDoc();
+  doc.layers[0].passes = 1;
+  doc.layers[0].cornerPower = 20;
+  doc.layers[0].cornerLength = 0.8;
+  const plan = buildPlan(doc);
+  const reduced = plan.moves.filter((move) => move.on && move.effectiveS < move.s);
+  assert.ok(reduced.length >= 4, `угловых сегментов: ${reduced.length}`);
+});
+test('bridge-перемычки выключают лазер внутри контура', () => {
+  const doc = demoDoc();
+  doc.layers[0].passes = 1;
+  doc.layers[0].tabsEnabled = true;
+  doc.layers[0].tabsCount = 3;
+  const plan = buildPlan(doc);
+  const gap = plan.moves.some((move, index) => !move.on && plan.moves[index - 1]?.on && plan.moves[index + 1]?.on);
+  assert.ok(gap, 'должен быть переезд с выключенным лазером между резами');
+});
+test('Z-шаг сбрасывается после программы', () => {
+  const doc = demoDoc();
+  doc.layers[0].passes = 2;
+  doc.layers[0].zStep = 1;
+  const plan = buildPlan(doc);
+  const text = serializePlan(plan, doc);
+  assert.ok(text.includes('G0 Z1'));
+  assert.ok(text.includes('G0 Z-1'));
+  assert.ok(text.indexOf('G0 Z-1') < text.indexOf('M5 ;'));
+});
+test('калибровочная матрица задаёт разные слои для ячеек', () => {
+  const doc = createPowerSpeedCalibrationDoc({ powerValues: [20, 50], speedValues: [300, 600] });
+  assert.equal(doc.objects.length, 5);
+  assert.equal(new Set(doc.objects.slice(0, 4).map((object) => object.layerId)).size, 4);
+  assert.equal(doc.layers.length, 5);
+});
+
 test('G-code содержит команды GRBL', () => {
   const doc = demoDoc();
   const plan = buildPlan(doc);
@@ -393,15 +443,16 @@ test('CSV и шаблоны переменных данных', () => {
   assert.equal(rows[0].name, 'Иван, Пётр');
   assert.equal(expandTemplate('{{name}}-{{#3}}', rows[0], 4), 'Иван, Пётр-005');
 });
-test('трассировка бинарного растра создаёт линии', () => {
+test('трассировка бинарного растра создаёт замкнутый контур', () => {
   const pixels = new Uint8ClampedArray(16 * 16 * 4);
   for (let y = 0; y < 16; y++) for (let x = 5; x < 11; x++) {
     const i = (y * 16 + x) * 4;
     pixels[i] = pixels[i + 1] = pixels[i + 2] = 0;
     pixels[i + 3] = 255;
   }
-  const segments = traceBinaryCenterline(16, 16, pixels, { threshold: 128, spacing: 2 });
-  assert.ok(segments.length >= 8);
+  const contours = traceBinaryContours(16, 16, pixels, { threshold: 128, simplify: 0.2 });
+  assert.ok(contours.length >= 1);
+  assert.ok(contours[0].length >= 4);
 });
 test('камерная гомография точечно переносит 4 маркера', () => {
   const h = fitAffineHomography([[0, 0], [10, 0], [10, 10], [0, 10]], [[100, 100], [120, 100], [120, 120], [100, 120]]);
@@ -415,11 +466,12 @@ test('карта фокуса и ротационная ось дают знач
   const gcode = rotaryAxisGcode(90, 40);
   assert.ok(gcode.startsWith('G1 A'));
 });
-test('postprocessor поддерживает Marlin и Ruida', () => {
+test('postprocessor поддерживает Marlin и не выдаёт фальшивый Ruida', () => {
   const grbl = 'G21\nG90\nM4 S500\nG1 X10 Y10\nM5';
   assert.ok(postprocessGcode(grbl, 'marlin').includes('M3'));
-  assert.ok(postprocessGcode(grbl, 'ruida').includes('LASER_OFF'));
-  assert.ok(POSTPROCESSORS.fluidnc.name === 'FluidNC');
+  assert.ok(postprocessGcode(grbl, 'fluidnc').includes('M4 S500'));
+  assert.ok(!POSTPROCESSORS.ruida);
+  assert.equal(POSTPROCESSORS.fluidnc.name, 'FluidNC');
 });
 test('spatial index и chunk генерация работают', () => {
   const index = new SpatialIndex(10);
@@ -427,6 +479,14 @@ test('spatial index и chunk генерация работают', () => {
   assert.equal(index.at(2, 2)[0].id, 'a');
   const chunks = chunkGcode(['G1 X1', 'G1 X2', 'G1 X3'], 2);
   assert.equal(chunks.length, 2);
+});
+test('serial держит байтовое окно GRBL, а не три строки', () => {
+  const serial = new LaserSerial();
+  assert.equal(serial.window, 120);
+  serial.setCharacterWindow(64);
+  assert.equal(serial.window, 64);
+  serial.setCharacterWindow(999);
+  assert.equal(serial.window, 127);
 });
 test('plugin API регистрирует tool', () => {
   const api = createPluginApi();

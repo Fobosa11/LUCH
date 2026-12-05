@@ -89,7 +89,7 @@ function extendSegment(segment, distance) {
   };
 }
 
-function applyKerfToClosedSubs(closedSubs, kerf) {
+export function applyKerfToClosedSubs(closedSubs, kerf) {
   if (!(Number(kerf) > 0) || !closedSubs.length) return closedSubs;
   const result = [];
   const polygons = groupRings(closedSubs);
@@ -209,6 +209,40 @@ export function buildPlan(doc, options = {}) {
     cy = y;
   };
 
+  // Режет контур, оставляя выключенный лазер на интервалах-перемычках.
+  const cutClosedWithTabs = (pts, tabs, layer, layerIndex, s, pass) => {
+    const ranges = (tabs || [])
+      .map((tab) => [Math.max(0, tab.startDistance), Math.min(Infinity, tab.endDistance)])
+      .filter(([a, b]) => b > a)
+      .sort((a, b) => a[0] - b[0]);
+    const inTab = (distance) => ranges.some(([a, b]) => distance >= a && distance <= b);
+    let cursorDistance = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (length <= 1e-9) continue;
+      const start = cursorDistance;
+      const end = cursorDistance + length;
+      const cuts = [start, end];
+      for (const [tabStart, tabEnd] of ranges) {
+        if (tabStart > start && tabStart < end) cuts.push(tabStart);
+        if (tabEnd > start && tabEnd < end) cuts.push(tabEnd);
+      }
+      const unique = [...new Set(cuts.map((value) => Number(value.toFixed(6))))].sort((x, y) => x - y);
+      for (let k = 1; k < unique.length; k++) {
+        const d0 = unique[k - 1];
+        const d1 = unique[k];
+        const t1 = (d1 - start) / length;
+        const x = a[0] + (b[0] - a[0]) * t1;
+        const y = a[1] + (b[1] - a[1]) * t1;
+        if (inTab((d0 + d1) / 2)) travel(x, y);
+        else cutTo(x, y, layer, layerIndex, s, pass);
+      }
+      cursorDistance = end;
+    }
+  };
+
   for (let layerIndex = 0; layerIndex < layers.length; layerIndex++) {
     const layer = layers[layerIndex];
     const layerObjects = (doc.objects || []).filter((o) => o.layerId === layer.id && !o.hidden);
@@ -244,16 +278,7 @@ export function buildPlan(doc, options = {}) {
           const interval = Math.max(0.02, Number(layer.interval) || 0.1);
           const segments = fillPolygons(polygons, interval, angle);
           const speed = Math.max(1, Number(layer.speed) || 1000);
-          const calculatedOverscan = overscanLengthMm(
-            speed,
-            Number(settings.acceleration) || 500,
-            Number(settings.laserOffDelay) || 0,
-          );
-          const overscan = Math.max(
-            0,
-            Number(layer.overscan) || 0,
-            calculatedOverscan,
-          );
+          const overscan = Math.max(0, Number(layer.overscan) || 0);
           for (const rawSegment of segments) {
             const segment = overscan > 0 ? extendSegment(rawSegment, overscan) : rawSegment;
             travel(segment.x1, segment.y1);
@@ -281,35 +306,27 @@ export function buildPlan(doc, options = {}) {
           }
         }
       } else {
-        const lineSubs = [];
+        const closedLineSubs = [];
+        const openLineSubs = [];
         for (const obj of layerObjects) {
           if (obj.type === 'image') continue;
           const world = transformSubs(obj.subs, obj.m);
           for (const subpath of world) {
-            if (subpath.closed && layer.kerfMode !== 'none' && layer.kerfMode !== 'designer') {
-              lineSubs.push(...applyKerfToClosedSubs([subpath], layer.kerf));
-            } else {
-              lineSubs.push(subpath);
-            }
+            if (subpath.closed) closedLineSubs.push(subpath);
+            else openLineSubs.push(subpath);
           }
         }
+        const kerfedClosed = layer.kerfMode !== 'none' && layer.kerfMode !== 'designer'
+          ? applyKerfToClosedSubs(closedLineSubs, layer.kerf)
+          : closedLineSubs;
+        const lineSubs = [...kerfedClosed, ...openLineSubs];
         const ordered = orderSubsForLayer(lineSubs, cx, cy);
         for (const subpath of ordered) {
           const pts = subpath.closed ? subpath.pts.concat([[subpath.pts[0][0], subpath.pts[0][1]]]) : subpath.pts;
           travel(pts[0][0], pts[0][1]);
           if (subpath.closed && layer.tabsEnabled) {
             const tabs = createTabs(subpath, { count: layer.tabsCount, width: layer.tabsWidth });
-            let arcDistance = 0;
-            for (let i = 1; i < pts.length; i++) {
-              const a = pts[i - 1];
-              const b = pts[i];
-              const segmentLength = Math.hypot(b[0] - a[0], b[1] - a[1]);
-              const midpoint = arcDistance + segmentLength / 2;
-              const inTab = tabs.some((tab) => midpoint >= tab.startDistance && midpoint <= tab.endDistance);
-              if (inTab) travel(b[0], b[1]);
-              else cutTo(b[0], b[1], layer, layerIndex, passS, pass);
-              arcDistance += segmentLength;
-            }
+            cutClosedWithTabs(pts, tabs, layer, layerIndex, passS, pass);
           } else {
             for (let i = 1; i < pts.length; i++) cutTo(pts[i][0], pts[i][1], layer, layerIndex, passS, pass);
           }
@@ -325,13 +342,35 @@ export function buildPlan(doc, options = {}) {
         continue;
       }
       for (let pass = 1; pass <= passes; pass++) {
+        const imageSpeed = Math.max(1, Number(layer.speed) || 1000);
+        const edgeOverscan = Math.max(
+          Number(layer.overscan) || 0,
+          overscanLengthMm(imageSpeed, Number(settings.acceleration) || 500, Number(settings.laserOffDelay) || 0),
+        );
         for (const move of job) {
           if (move.on) {
-            travel(move.x0, move.y0);
+            let prepared = move;
+            if (edgeOverscan > 0 && (move.edgeStart || move.edgeEnd)) {
+              const dx = move.x1 - move.x0;
+              const dy = move.y1 - move.y0;
+              const length = Math.hypot(dx, dy);
+              if (length > 1e-6) {
+                const ux = dx / length;
+                const uy = dy / length;
+                prepared = {
+                  ...move,
+                  x0: move.edgeStart ? move.x0 - ux * edgeOverscan : move.x0,
+                  y0: move.edgeStart ? move.y0 - uy * edgeOverscan : move.y0,
+                  x1: move.edgeEnd ? move.x1 + ux * edgeOverscan : move.x1,
+                  y1: move.edgeEnd ? move.y1 + uy * edgeOverscan : move.y1,
+                };
+              }
+            }
+            travel(prepared.x0, prepared.y0);
             const imageS = layer.powerRamp && passes > 1
-              ? Math.round(move.s * (0.7 + 0.3 * (pass / passes)))
-              : move.s;
-            cutTo(move.x1, move.y1, layer, layerIndex, imageS, pass);
+              ? Math.round(prepared.s * (0.7 + 0.3 * (pass / passes)))
+              : prepared.s;
+            cutTo(prepared.x1, prepared.y1, layer, layerIndex, imageS, pass);
           }
         }
       }
@@ -342,33 +381,80 @@ export function buildPlan(doc, options = {}) {
     travel(Number(settings.startX) || 0, Number(settings.startY) || 0);
   }
 
-  for (let i = 1; i < moves.length - 1; i++) {
-    const previous = moves[i - 1];
-    const move = moves[i];
-    const next = moves[i + 1];
-    if (!previous.on || !move.on || !next.on) continue;
-    const incomingX = move.x0 - previous.x0;
-    const incomingY = move.y0 - previous.y0;
-    const outgoingX = next.x1 - move.x0;
-    const outgoingY = next.y1 - move.y0;
-    const incomingLength = Math.hypot(incomingX, incomingY);
-    const outgoingLength = Math.hypot(outgoingX, outgoingY);
-    if (incomingLength < 1e-6 || outgoingLength < 1e-6) continue;
-    const cosine = (incomingX * outgoingX + incomingY * outgoingY) / (incomingLength * outgoingLength);
-    const turnAngle = Math.acos(Math.max(-1, Math.min(1, cosine))) * (180 / Math.PI);
-    if (turnAngle >= 35) {
-      const layer = (doc.layers || []).find((entry) => entry.id === move.layerId);
-      const cornerPercent = Math.max(0, Math.min(Number(layer?.cornerPower) || 30, 100));
-      const cornerS = Math.round((move.s || 0) * cornerPercent / 100);
-      const reducedS = Math.round((move.effectiveS || move.s || 0) * (turnAngle >= 90 ? 0.7 : 0.85));
-      move.effectiveS = Math.max(cornerS, reducedS);
-    }
-  }
+  applyCornerCompensation(moves, doc);
 
   const stats = computeStats(moves, doc);
   const thermal = buildThermalMap(moves, doc);
   if (thermal.warnings.length) warnings.push(...thermal.warnings);
   return { moves, stats, thermal, warnings };
+}
+
+function applyCornerCompensation(moves, doc) {
+  if (!Array.isArray(moves) || moves.length < 3) return moves;
+  const junctions = new Map();
+  for (let i = 1; i < moves.length; i++) {
+    const previous = moves[i - 1];
+    const current = moves[i];
+    if (!previous.on || !current.on || previous.layerId !== current.layerId || previous.pass !== current.pass) continue;
+    if (Math.hypot(previous.x1 - current.x0, previous.y1 - current.y0) > 0.01) continue;
+    const incoming = [previous.x1 - previous.x0, previous.y1 - previous.y0];
+    const outgoing = [current.x1 - current.x0, current.y1 - current.y0];
+    const incomingLength = Math.hypot(...incoming);
+    const outgoingLength = Math.hypot(...outgoing);
+    if (incomingLength < 1e-6 || outgoingLength < 1e-6) continue;
+    const cosine = (incoming[0] * outgoing[0] + incoming[1] * outgoing[1]) / (incomingLength * outgoingLength);
+    const angle = Math.acos(Math.max(-1, Math.min(1, cosine))) * (180 / Math.PI);
+    if (angle >= 35) junctions.set(i, angle);
+  }
+  if (!junctions.size) return moves;
+
+  const result = [];
+  for (let i = 0; i < moves.length; i++) {
+    const move = moves[i];
+    const layer = (doc.layers || []).find((entry) => entry.id === move.layerId);
+    const cornerPercent = Math.max(0, Math.min(100, Number(layer?.cornerPower ?? 100)));
+    const startCorner = junctions.has(i);
+    const endCorner = junctions.has(i + 1);
+    if (!move.on || !layer || cornerPercent >= 100 || (!startCorner && !endCorner)) {
+      result.push(move);
+      continue;
+    }
+    const length = Math.hypot(move.x1 - move.x0, move.y1 - move.y0);
+    if (length < 0.01) {
+      result.push(move);
+      continue;
+    }
+    const cornerLength = Math.max(0.05, Math.min(Number(layer.cornerLength) || 0.6, length / 2));
+    const factor = Math.max(0.01, cornerPercent / 100);
+    const ux = (move.x1 - move.x0) / length;
+    const uy = (move.y1 - move.y0) / length;
+    const at = (distance) => ({ x: move.x0 + ux * distance, y: move.y0 + uy * distance });
+    const boundaries = [0];
+    if (startCorner) boundaries.push(Math.min(cornerLength, length));
+    if (endCorner) boundaries.push(Math.max(length - cornerLength, 0));
+    boundaries.push(length);
+    const unique = [...new Set(boundaries.map((value) => Number(value.toFixed(6))))].sort((a, b) => a - b);
+    for (let k = 1; k < unique.length; k++) {
+      const from = unique[k - 1];
+      const to = unique[k];
+      if (to - from < 1e-6) continue;
+      const middle = (from + to) / 2;
+      const reduced = (startCorner && middle <= cornerLength) || (endCorner && middle >= length - cornerLength);
+      const start = at(from);
+      const end = at(to);
+      result.push({
+        ...move,
+        x0: start.x,
+        y0: start.y,
+        x1: end.x,
+        y1: end.y,
+        effectiveS: reduced ? Math.max(1, Math.round((move.effectiveS ?? move.s) * factor)) : move.effectiveS,
+      });
+    }
+  }
+  moves.length = 0;
+  moves.push(...result);
+  return moves;
 }
 
 export function computeStats(moves, doc) {
@@ -486,10 +572,21 @@ export function serializePlan(plan, doc, options = {}) {
   let lastS = 0;
   let lastLayer = null;
   let lastPass = null;
+  let zOffset = 0;
+
+  const resetZ = () => {
+    if (zOffset > 0) {
+      lines.push('G91');
+      lines.push(`G0 Z-${fmtNumber(zOffset, 3)}`);
+      lines.push('G90');
+      zOffset = 0;
+    }
+  };
 
   for (const move of plan.moves) {
     if (move.on) {
       if (move.layerId !== lastLayer) {
+        resetZ();
         const layer = (doc.layers || []).find((l) => l.id === move.layerId);
         if (layer) lines.push(`; ${layer.name}`);
         lastLayer = move.layerId;
@@ -506,6 +603,7 @@ export function serializePlan(plan, doc, options = {}) {
             lines.push('G91');
             lines.push(`G0 Z${fmtNumber(layer.zStep, 3)}`);
             lines.push('G90');
+            zOffset += Number(layer.zStep) || 0;
           }
           if (layer?.passPause > 0) lines.push(`G4 P${fmtNumber(layer.passPause, 3)} ; пауза между проходами`);
         }
@@ -545,6 +643,7 @@ export function serializePlan(plan, doc, options = {}) {
     }
   }
 
+  resetZ();
   lines.push('M5 ; лазер выключен');
   if (settings.returnToOrigin !== false) lines.push(`G0 X${fmtNumber(Number(settings.startX) || 0)} Y${fmtNumber(Number(settings.startY) || 0)}`);
   lines.push('; Конец программы');

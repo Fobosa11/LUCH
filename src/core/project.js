@@ -30,7 +30,8 @@ export function defaultLayers() {
       kerf: 0,
       kerfMode: 'compensation',
       overscan: 0,
-      cornerPower: 30,
+      cornerPower: 80,
+      cornerLength: 0.6,
       tabsEnabled: false,
       tabsCount: 3,
       tabsWidth: 1,
@@ -55,7 +56,8 @@ export function defaultLayers() {
       kerf: 0,
       kerfMode: 'compensation',
       overscan: 0,
-      cornerPower: 30,
+      cornerPower: 80,
+      cornerLength: 0.6,
       visible: true,
       output: true,
       note: '',
@@ -74,7 +76,8 @@ export function defaultLayers() {
       kerf: 0,
       kerfMode: 'compensation',
       overscan: 0,
-      cornerPower: 30,
+      cornerPower: 80,
+      cornerLength: 0.6,
       visible: true,
       output: true,
       note: '',
@@ -205,7 +208,7 @@ export function normalizeDoc(input) {
   doc.settings.laserOffDelay = Math.max(0, Math.min(5, numberOr(doc.settings.laserOffDelay, 0)));
   doc.settings.powerCompensation = doc.settings.powerCompensation !== false;
   doc.settings.characterWindow = Math.max(20, Math.min(127, Math.round(numberOr(doc.settings.characterWindow, 127))));
-  doc.settings.protocol = ['grbl', 'fluidnc', 'lasergrbl', 'marlin', 'ruida'].includes(doc.settings.protocol) ? doc.settings.protocol : 'grbl';
+  doc.settings.protocol = ['grbl', 'fluidnc', 'lasergrbl', 'marlin'].includes(doc.settings.protocol) ? doc.settings.protocol : 'grbl';
   doc.settings.postHeader = String(doc.settings.postHeader || '').slice(0, 2000);
   doc.settings.postFooter = String(doc.settings.postFooter || '').slice(0, 2000);
   doc.settings.machineName = String(doc.settings.machineName || 'GRBL станок').slice(0, 80);
@@ -238,7 +241,8 @@ function normalizeLayer(layer, index) {
     kerf: Math.max(0, Math.min(0.5, numberOr(layer.kerf, 0))),
     kerfMode: ['compensation', 'designer', 'none'].includes(layer.kerfMode) ? layer.kerfMode : 'compensation',
     overscan: Math.max(0, Math.min(10, numberOr(layer.overscan, 0))),
-    cornerPower: Math.max(0, Math.min(100, numberOr(layer.cornerPower, 30))),
+    cornerPower: Math.max(0, Math.min(100, numberOr(layer.cornerPower, 80))),
+    cornerLength: Math.max(0.05, Math.min(5, numberOr(layer.cornerLength, 0.6))),
     tabsEnabled: Boolean(layer.tabsEnabled),
     tabsCount: Math.max(2, Math.min(6, Math.round(numberOr(layer.tabsCount, 3)))),
     tabsWidth: Math.max(0.2, Math.min(3, numberOr(layer.tabsWidth, 1))),

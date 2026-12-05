@@ -204,8 +204,8 @@ function registerFileHandlers() {
 
 function registerSerialHandlers() {
   const ses = session.defaultSession;
-  ses.setPermissionCheckHandler((_webContents, permission) => permission === 'serial');
-  ses.setPermissionRequestHandler((_webContents, permission, callback) => callback(permission === 'serial'));
+  ses.setPermissionCheckHandler((_webContents, permission) => ['serial', 'media'].includes(permission));
+  ses.setPermissionRequestHandler((_webContents, permission, callback) => callback(['serial', 'media'].includes(permission)));
   ses.setDevicePermissionHandler((details) => details.deviceType === 'serial');
 
   ses.on('select-serial-port', async (event, portList, _webContents, callback) => {
