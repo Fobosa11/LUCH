@@ -2707,6 +2707,10 @@ function renderDocProperties(body) {
         <label class="field"><span>Название профиля станка</span><input id="set-machine-name" type="text" maxlength="80" value="${escapeHtml(S.doc.settings.machineName || 'GRBL станок')}"></label>
         <label class="field"><span>Max feed X, мм/мин</span><input id="set-feed-x" type="number" min="1" max="30000" step="100" value="${S.doc.settings.maxFeedX ?? 3000}"></label>
         <label class="field"><span>Max feed Y, мм/мин</span><input id="set-feed-y" type="number" min="1" max="30000" step="100" value="${S.doc.settings.maxFeedY ?? 3000}"></label>
+        <label class="field"><span>Max feed Z, мм/мин</span><input id="set-feed-z" type="number" min="1" max="30000" step="10" value="${S.doc.settings.maxFeedZ ?? 500}"></label>
+        <label class="field"><span>Steps/mm X ($100)</span><input id="set-steps-x" type="number" min="1" step="1" value="${S.doc.settings.stepsPerMmX ?? 80}"></label>
+        <label class="field"><span>Steps/mm Y ($101)</span><input id="set-steps-y" type="number" min="1" step="1" value="${S.doc.settings.stepsPerMmY ?? 80}"></label>
+        <label class="field"><span>Steps/mm Z ($102)</span><input id="set-steps-z" type="number" min="1" step="1" value="${S.doc.settings.stepsPerMmZ ?? 400}"></label>
         <label class="field"><span>Максимум S ($30)</span><input id="set-max-s" type="number" min="1" max="100000" step="1" value="${S.doc.settings.maxS}"></label>
         <label class="field"><span>Быстрый ход, мм/мин</span><input id="set-rapid" type="number" min="100" max="30000" step="100" value="${S.doc.settings.rapid}"></label>
         <label class="field"><span>Ускорение, мм/с²</span><input id="set-acceleration" type="number" min="1" max="50000" step="10" value="${S.doc.settings.acceleration ?? 500}"></label>
@@ -2791,6 +2795,10 @@ function renderDocProperties(body) {
   bindChange('#set-machine-name', (value) => commitDoc('Профиль станка', () => { S.doc.settings.machineName = String(value || 'GRBL станок').trim().slice(0, 80); }));
   bindChange('#set-feed-x', (value) => commitDoc('Max feed X', () => { S.doc.settings.maxFeedX = clamp(numberValue(value, 3000), 1, 30000); }));
   bindChange('#set-feed-y', (value) => commitDoc('Max feed Y', () => { S.doc.settings.maxFeedY = clamp(numberValue(value, 3000), 1, 30000); }));
+  bindChange('#set-feed-z', (value) => commitDoc('Max feed Z', () => { S.doc.settings.maxFeedZ = clamp(numberValue(value, 500), 1, 30000); }));
+  bindChange('#set-steps-x', (value) => commitDoc('Steps/mm X', () => { S.doc.settings.stepsPerMmX = clamp(numberValue(value, 80), 1, 100000); }));
+  bindChange('#set-steps-y', (value) => commitDoc('Steps/mm Y', () => { S.doc.settings.stepsPerMmY = clamp(numberValue(value, 80), 1, 100000); }));
+  bindChange('#set-steps-z', (value) => commitDoc('Steps/mm Z', () => { S.doc.settings.stepsPerMmZ = clamp(numberValue(value, 400), 1, 100000); }));
   bindChange('#set-max-s', (value) => commitDoc('Максимум S', () => { S.doc.settings.maxS = clamp(Math.round(numberValue(value, 1000)), 1, 100000); }));
   bindChange('#set-rapid', (value) => commitDoc('Быстрый ход', () => { S.doc.settings.rapid = clamp(Math.round(numberValue(value, 6000)), 100, 30000); }));
   bindChange('#set-acceleration', (value) => commitDoc('Ускорение', () => {
@@ -4652,7 +4660,10 @@ function openPluginsDialog() {
   }
 });</pre>
     <div class="card"><div class="card-title">Зарегистрированные инструменты</div><div id="plugin-list" class="tiny dim">—</div></div>
-    <div class="dialog-note">Плагин получает управляемый API и не должен обращаться к DOM напрямую. Запускайте только свой код.</div>`;
+    <div class="dialog-note">Плагин получает управляемый API и не должен обращаться к DOM напрямую. Запускайте только свой код.</div>
+    <div class="form-grid" style="margin-top:8px">
+      <label class="field"><span>Загрузить .js/.mjs плагин</span><input id="plugin-file" type="file" accept=".js,.mjs,text/javascript"></label>
+    </div>`;
   openModal({
     title: 'Плагины',
     body,
@@ -4663,7 +4674,7 @@ function openPluginsDialog() {
       const render = () => {
         const items = pluginHost.list();
         if (!items.tools.length && !items.macros.length) {
-          list.innerHTML = '<span>Пока нет плагинов. Зарегистрируйте инструмент через консоль и нажмите «Обновить».</span>';
+          list.innerHTML = '<span>Пока нет плагинов. Зарегистрируйте инструмент через консоль или загрузите .js-файл.</span>';
           return;
         }
         list.innerHTML = items.tools.map((id) => `<div class="stat-line"><span>${escapeHtml(id)}</span><button class="btn ghost" data-run="${escapeHtml(id)}">Запустить</button></div>`).join('');
@@ -4679,6 +4690,27 @@ function openPluginsDialog() {
         });
       };
       content.querySelector('#plugin-list').addEventListener('dblclick', render);
+      content.querySelector('#plugin-file').addEventListener('change', async (event) => {
+        const file = event.target.files?.[0];
+        if (!file) return;
+        const confirmed = await confirmDialog({
+          title: 'Загрузить плагин?',
+          message: 'JS-файл выполнится в контексте LUCH. Загружайте только собственный проверенный код.',
+          confirmLabel: 'Загрузить',
+          danger: true,
+        });
+        if (!confirmed) return;
+        const url = URL.createObjectURL(file);
+        try {
+          await import(/* webpackIgnore: true */ url);
+          toast('Плагин загружен', 'ok', file.name);
+          render();
+        } catch (error) {
+          toast('Не удалось загрузить плагин', 'error', error.message);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      });
       const refresh = document.createElement('button');
       refresh.className = 'btn ghost';
       refresh.textContent = 'Обновить';
