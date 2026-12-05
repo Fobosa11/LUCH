@@ -20,7 +20,7 @@
 
 - **[LUCH-2.0.0-portable.exe](release/LUCH-2.0.0-portable.exe)** — один файл, без установки (Windows 10/11 x64).
 - **[LUCH-2.0.0-win64.zip](release/LUCH-2.0.0-win64.zip)** — распаковать и запустить `LUCH.exe` (рекомендуется при проблемах с EXE).
-- **[HTML-версия](web/LUCH.html)** — открыть в Chrome или Edge.
+- **[HTML-версия](web/LUCH.html)** — открыть в Chrome или Edge. Онлайн: **https://fobosa11.github.io/LUCH/**
 - Исходники и документация — этот репозиторий.
 
 > ZIP-сборка запускается через `LUCH.exe` (нативный лаунчер), который запускает `LUCH-app.exe` с флагом `--no-sandbox`. Это нужно для старых/ограниченных Windows-профилей и не влияет на локальные файлы проекта.

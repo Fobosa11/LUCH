@@ -3992,7 +3992,12 @@ function openVectorImportOptions(parsed, sourceName, format) {
   }
   const sourceLayers = new Set(items.map((item) => item.layerKey || item.layerName));
   const hasNamedLayers = items.some((item) => item.layerKey && !String(item.layerKey).startsWith('color:'));
-  const savedStructure = localStorage.getItem('luch.import.structure');
+  let savedStructure = null;
+  try {
+    savedStructure = localStorage.getItem('luch.import.structure');
+  } catch {
+    savedStructure = null;
+  }
   const defaultStructure = savedStructure || (hasNamedLayers ? 'layers' : 'colors');
   const body = document.createElement('div');
   body.innerHTML = `
@@ -4025,7 +4030,11 @@ function openVectorImportOptions(parsed, sourceName, format) {
           const structure = content.querySelector('#import-structure').value;
           const fit = content.querySelector('#import-fit').checked;
           const scalePercent = clamp(numberValue(content.querySelector('#import-scale').value, 100), 1, 2000);
-          localStorage.setItem('luch.import.structure', structure);
+          try {
+            localStorage.setItem('luch.import.structure', structure);
+          } catch {
+            /* локальное хранилище может быть недоступно */
+          }
           applyVectorImport(parsed, sourceName, format, { structure, fit, scalePercent });
         },
       },
