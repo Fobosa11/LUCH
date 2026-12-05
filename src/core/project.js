@@ -100,10 +100,18 @@ export function defaultSettings() {
     postHeader: '',
     postFooter: '',
     machineName: 'GRBL станок',
+    machineProfile: 'generic-grbl',
     maxFeedX: 3000,
     maxFeedY: 3000,
+    maxFeedZ: 500,
     accelerationX: 500,
     accelerationY: 500,
+    stepsPerMmX: 80,
+    stepsPerMmY: 80,
+    stepsPerMmZ: 400,
+    workOrigin: 'front-left',
+    rotary: { enabled: false, diameter: 50, units: 'deg' },
+    focusMap: { enabled: false, z00: 0, z10: 0, z11: 0, z01: 0 },
     returnToOrigin: true,
     startX: 0,
     startY: 0,
@@ -212,10 +220,27 @@ export function normalizeDoc(input) {
   doc.settings.postHeader = String(doc.settings.postHeader || '').slice(0, 2000);
   doc.settings.postFooter = String(doc.settings.postFooter || '').slice(0, 2000);
   doc.settings.machineName = String(doc.settings.machineName || 'GRBL станок').slice(0, 80);
+  doc.settings.machineProfile = ['cnc3040-pro', 'cnc3040-pro-300x400', 'generic-grbl'].includes(doc.settings.machineProfile) ? doc.settings.machineProfile : 'generic-grbl';
   doc.settings.maxFeedX = Math.max(1, numberOr(doc.settings.maxFeedX, 3000));
   doc.settings.maxFeedY = Math.max(1, numberOr(doc.settings.maxFeedY, 3000));
+  doc.settings.maxFeedZ = Math.max(1, numberOr(doc.settings.maxFeedZ, 500));
   doc.settings.accelerationX = Math.max(1, numberOr(doc.settings.accelerationX, doc.settings.acceleration));
   doc.settings.accelerationY = Math.max(1, numberOr(doc.settings.accelerationY, doc.settings.acceleration));
+  doc.settings.stepsPerMmX = Math.max(1, numberOr(doc.settings.stepsPerMmX, 80));
+  doc.settings.stepsPerMmY = Math.max(1, numberOr(doc.settings.stepsPerMmY, 80));
+  doc.settings.stepsPerMmZ = Math.max(1, numberOr(doc.settings.stepsPerMmZ, 400));
+  doc.settings.rotary = {
+    enabled: Boolean(doc.settings.rotary?.enabled),
+    diameter: Math.max(1, numberOr(doc.settings.rotary?.diameter, 50)),
+    units: doc.settings.rotary?.units === 'mm' ? 'mm' : 'deg',
+  };
+  doc.settings.focusMap = {
+    enabled: Boolean(doc.settings.focusMap?.enabled),
+    z00: numberOr(doc.settings.focusMap?.z00, 0),
+    z10: numberOr(doc.settings.focusMap?.z10, 0),
+    z11: numberOr(doc.settings.focusMap?.z11, 0),
+    z01: numberOr(doc.settings.focusMap?.z01, 0),
+  };
   const layerIds = new Set(doc.layers.map((layer) => layer.id));
   for (const object of doc.objects) {
     if (!layerIds.has(object.layerId)) object.layerId = doc.layers[0].id;

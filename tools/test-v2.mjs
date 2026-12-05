@@ -24,7 +24,7 @@ const url = 'file:///' + path.resolve('dist/LUCH.html').replace(/\\/g, '/') + '?
 await page.goto(url, { waitUntil: 'load' });
 await page.waitForFunction(() => window.__LUCH__, null, { timeout: 30000 });
 await page.waitForTimeout(700);
-check('загружена версия 2.2', (await page.evaluate(() => window.__LUCH__.version)) === '2.2.0');
+check('загружена версия 2.3', (await page.evaluate(() => window.__LUCH__.version)) === '2.3.0');
 check('11 инструментов, включая узлы и контур', (await page.locator('.tool').count()) === 11);
 check('кнопки отмены и повтора подписаны', (await page.locator('#btn-undo').innerText()).includes('Отменить') && (await page.locator('#btn-redo').innerText()).includes('Повторить'));
 

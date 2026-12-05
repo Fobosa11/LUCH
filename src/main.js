@@ -52,9 +52,12 @@ import { LaserSerial } from './serial.js';
 import { createPowerSpeedCalibrationDoc, createKerfTestDoc } from './core/calibration.js';
 import { postprocessGcode, POSTPROCESSORS } from './core/postprocess.js';
 import { analyzeJobSafety } from './core/safety.js';
-import { nestGrid, calculateUtilization } from './core/cutting.js';
+import { nestGrid, nestPolygons, calculateUtilization } from './core/cutting.js';
 import { parseCsv, expandTemplate } from './core/data.js';
 import { traceBinaryContours, simplifyContour } from './core/vectorize.js';
+import { MACHINE_PROFILES, machineProfileById, applyMachineProfile } from './core/machine.js';
+import { fitAffineHomography, transformCameraPoint } from './core/camera.js';
+import { createPluginApi } from './core/plugins.js';
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -99,6 +102,7 @@ const S = {
   doc: restored || createDoc(),
   tool: 'select',
   transformMode: 'all',
+  camera: { visible: false, dataUrl: null, homography: null, opacity: 0.35, image: null },
   selection: [],
   activeLayerId: (restored || null)?.layers?.[0]?.id || 'layer_cut',
   view: { scale: 2.2, ox: 120, oy: 360, initialized: false, autoFit: true },
@@ -415,6 +419,66 @@ function bedScreenRect() {
   };
 }
 
+function triangleAffine(s0, s1, s2, d0, d1, d2) {
+  const denominator = s0[0] * (s1[1] - s2[1]) + s1[0] * (s2[1] - s0[1]) + s2[0] * (s0[1] - s1[1]);
+  if (Math.abs(denominator) < 1e-9) return null;
+  const a = (d0[0] * (s1[1] - s2[1]) + d1[0] * (s2[1] - s0[1]) + d2[0] * (s0[1] - s1[1])) / denominator;
+  const c = (d0[0] * (s2[0] - s1[0]) + d1[0] * (s0[0] - s2[0]) + d2[0] * (s1[0] - s0[0])) / denominator;
+  const e = (d0[0] * (s1[0] * s2[1] - s2[0] * s1[1]) + d1[0] * (s2[0] * s0[1] - s0[0] * s2[1]) + d2[0] * (s0[0] * s1[1] - s1[0] * s0[1])) / denominator;
+  const b = (d0[1] * (s1[1] - s2[1]) + d1[1] * (s2[1] - s0[1]) + d2[1] * (s0[1] - s1[1])) / denominator;
+  const d = (d0[1] * (s2[0] - s1[0]) + d1[1] * (s0[0] - s2[0]) + d2[1] * (s1[0] - s0[0])) / denominator;
+  const f = (d0[1] * (s1[0] * s2[1] - s2[0] * s1[1]) + d1[1] * (s2[0] * s0[1] - s0[0] * s2[1]) + d2[1] * (s0[0] * s1[1] - s1[0] * s0[1])) / denominator;
+  return [a, b, c, d, e, f];
+}
+
+function drawCameraOverlay() {
+  const camera = S.camera;
+  if (!camera?.image || !camera.homography) return;
+  const image = camera.image;
+  const steps = 10;
+  const project = (x, y) => transformCameraPoint([x, y], camera.homography);
+  ctx.save();
+  ctx.setTransform(DPR * S.view.scale, 0, 0, -DPR * S.view.scale, DPR * S.view.ox, DPR * S.view.oy);
+  ctx.beginPath();
+  ctx.rect(0, 0, S.doc.w, S.doc.h);
+  ctx.clip();
+  ctx.globalAlpha = Math.max(0.05, Math.min(0.9, camera.opacity ?? 0.35));
+  const drawTriangle = (source, destination) => {
+    const matrix = triangleAffine(source[0], source[1], source[2], destination[0], destination[1], destination[2]);
+    if (!matrix) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(destination[0][0], destination[0][1]);
+    ctx.lineTo(destination[1][0], destination[1][1]);
+    ctx.lineTo(destination[2][0], destination[2][1]);
+    ctx.closePath();
+    ctx.clip();
+    ctx.transform(...matrix);
+    ctx.drawImage(image, 0, 0);
+    ctx.restore();
+  };
+  for (let row = 0; row < steps; row++) {
+    for (let col = 0; col < steps; col++) {
+      const u0 = (col / steps) * image.naturalWidth;
+      const u1 = ((col + 1) / steps) * image.naturalWidth;
+      const v0 = (row / steps) * image.naturalHeight;
+      const v1 = ((row + 1) / steps) * image.naturalHeight;
+      const s00 = [u0, v0];
+      const s10 = [u1, v0];
+      const s11 = [u1, v1];
+      const s01 = [u0, v1];
+      const d00 = project(u0, v0);
+      const d10 = project(u1, v0);
+      const d11 = project(u1, v1);
+      const d01 = project(u0, v1);
+      if (!d00 || !d10 || !d11 || !d01) continue;
+      drawTriangle([s00, s10, s11], [d00, d10, d11]);
+      drawTriangle([s00, s11, s01], [d00, d11, d01]);
+    }
+  }
+  ctx.restore();
+}
+
 function drawScene() {
   resetTransform();
   ctx.clearRect(0, 0, CW, CH);
@@ -426,6 +490,7 @@ function drawScene() {
   ctx.fillRect(0, 0, CW, CH);
 
   drawBed();
+  if (S.camera.visible) drawCameraOverlay();
   drawGrid();
   if (S.preview.active) drawPreview();
   else {
@@ -2618,7 +2683,13 @@ function renderDocProperties(body) {
     </div>
     <div class="card">
       <div class="card-title">Вывод на станок</div>
-      <label class="field"><span>Режим лазера</span>
+      <label class="field"><span>Профиль станка</span>
+        <select id="set-machine-profile">
+          ${Object.values(MACHINE_PROFILES).map((profile) => `<option value="${profile.id}" ${S.doc.settings.machineProfile === profile.id ? 'selected' : ''}>${escapeHtml(profile.name)}</option>`).join('')}
+        </select>
+      </label>
+      <div class="tiny dim" style="margin-top:5px">${escapeHtml(machineProfileById(S.doc.settings.machineProfile)?.note || 'Выберите профиль или настройте поля вручную.')}</div>
+      <label class="field" style="margin-top:7px"><span>Режим лазера</span>
         <select id="set-laser-mode">
           <option value="M4" ${S.doc.settings.laserMode === 'M4' ? 'selected' : ''}>M4 — динамическая (рекомендуется)</option>
           <option value="M3" ${S.doc.settings.laserMode === 'M3' ? 'selected' : ''}>M3 — постоянная мощность</option>
@@ -2647,6 +2718,17 @@ function renderDocProperties(body) {
       </div>
       <label class="check" style="margin-top:8px"><input id="set-power-comp" type="checkbox" ${S.doc.settings.powerCompensation !== false ? 'checked' : ''}> Снижать мощность при реальном замедлении</label>
       <label class="check" style="margin-top:8px"><input id="set-return" type="checkbox" ${S.doc.settings.returnToOrigin !== false ? 'checked' : ''}> Возвращаться в начало после программы</label>
+    </div>
+    <div class="card">
+      <div class="card-title">Ротационная ось и карта фокуса</div>
+      <label class="check"><input id="set-rotary" type="checkbox" ${S.doc.settings.rotary?.enabled ? 'checked' : ''}> Ротационная ось (цилиндр)</label>
+      <div class="form-grid" style="margin-top:7px">
+        <label class="field"><span>Диаметр, мм</span><input id="set-rotary-diameter" type="number" min="1" max="500" step="0.1" value="${S.doc.settings.rotary?.diameter ?? 50}"></label>
+        <label class="field"><span>Единицы A</span><select id="set-rotary-units"><option value="deg" ${S.doc.settings.rotary?.units !== 'mm' ? 'selected' : ''}>градусы</option><option value="mm" ${S.doc.settings.rotary?.units === 'mm' ? 'selected' : ''}>мм дуги</option></select></label>
+      </div>
+      <label class="check" style="margin-top:8px"><input id="set-focus-enabled" type="checkbox" ${S.doc.settings.focusMap?.enabled ? 'checked' : ''}> Карта фокуса по 4 углам</label>
+      <button id="btn-focus-map" class="btn ghost" style="width:100%;margin-top:7px">Задать Z углов…</button>
+      <div class="tiny dim" style="margin-top:6px">Z меняется по билинейной карте стола. Для ротационной оси Y заменяется на A; проверьте steps/degree в GRBL.</div>
     </div>
     <div class="card">
       <div class="card-title">Расчёт</div>
@@ -2698,6 +2780,14 @@ function renderDocProperties(body) {
   });
   bindChange('#set-laser-mode', (value) => commitDoc('Режим лазера', () => { S.doc.settings.laserMode = value === 'M3' ? 'M3' : 'M4'; }));
   bindChange('#set-protocol', (value) => commitDoc('Постпроцессор', () => { S.doc.settings.protocol = ['grbl', 'fluidnc', 'lasergrbl', 'marlin'].includes(value) ? value : 'grbl'; }));
+  bindChange('#set-machine-profile', (value) => {
+    if (!machineProfileById(value)) return;
+    commitDoc('Профиль станка', () => {
+      applyMachineProfile(S.doc, value);
+    });
+    fitView(true);
+    toast('Профиль станка применён', 'ok', machineProfileById(value)?.note || value);
+  });
   bindChange('#set-machine-name', (value) => commitDoc('Профиль станка', () => { S.doc.settings.machineName = String(value || 'GRBL станок').trim().slice(0, 80); }));
   bindChange('#set-feed-x', (value) => commitDoc('Max feed X', () => { S.doc.settings.maxFeedX = clamp(numberValue(value, 3000), 1, 30000); }));
   bindChange('#set-feed-y', (value) => commitDoc('Max feed Y', () => { S.doc.settings.maxFeedY = clamp(numberValue(value, 3000), 1, 30000); }));
@@ -2725,6 +2815,23 @@ function renderDocProperties(body) {
       S.doc.settings.powerCompensation = event.target.checked;
     });
   });
+  $('#set-rotary')?.addEventListener('change', (event) => {
+    commitDoc('Ротационная ось', () => {
+      S.doc.settings.rotary = { ...(S.doc.settings.rotary || {}), enabled: event.target.checked };
+    });
+  });
+  bindChange('#set-rotary-diameter', (value) => commitDoc('Диаметр ротационной оси', () => {
+    S.doc.settings.rotary = { ...(S.doc.settings.rotary || {}), diameter: clamp(numberValue(value, 50), 1, 500) };
+  }));
+  bindChange('#set-rotary-units', (value) => commitDoc('Единицы ротационной оси', () => {
+    S.doc.settings.rotary = { ...(S.doc.settings.rotary || {}), units: value === 'mm' ? 'mm' : 'deg' };
+  }));
+  $('#set-focus-enabled')?.addEventListener('change', (event) => {
+    commitDoc('Карта фокуса', () => {
+      S.doc.settings.focusMap = { ...(S.doc.settings.focusMap || {}), enabled: event.target.checked };
+    });
+  });
+  on($('#btn-focus-map'), 'click', openFocusMapDialog);
   on($('#btn-estimate'), 'click', estimateTime);
   on($('#btn-export-svg'), 'click', exportSvgFile);
 }
@@ -3609,6 +3716,189 @@ async function openCameraDialog() {
   return modal;
 }
 
+async function openCameraCalibrationDialog() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    toast('Камера недоступна', 'error', 'Нужен браузер/Electron с поддержкой getUserMedia.');
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+  } catch (error) {
+    toast('Не удалось открыть камеру', 'error', error.message);
+    return;
+  }
+  let captured = null;
+  let sourcePoints = [];
+  let dragIndex = -1;
+  let canvas;
+  let context;
+  let imageBox = null;
+  const body = document.createElement('div');
+  body.innerHTML = `<div class="tiny dim" style="margin-bottom:7px">Снимите кадр, затем поставьте четыре точки в углы рабочего поля на фото. Порядок: левый нижний → правый нижний → правый верхний → левый верхний.</div>
+    <video id="camera-cal-video" autoplay playsinline style="width:100%;max-height:48vh;border-radius:8px;background:#000"></video>
+    <canvas id="camera-cal-canvas" width="1000" height="620" style="display:none;width:100%;border-radius:8px;background:#05070a;touch-action:none"></canvas>
+    <div class="form-grid" style="margin-top:8px">
+      <label class="field"><span>Прозрачность, %</span><input id="camera-opacity" type="range" min="5" max="85" step="1" value="35"></label>
+      <label class="field"><span>Порядок точек</span><div class="chip" style="border-radius:7px;padding:6px 8px">4 угла</div></label>
+    </div>
+    <div class="dialog-note">Точки — это углы стола на изображении. Совмещение работает для плоской поверхности; для высоких объектов нужна отдельная калибровка.</div>`;
+  const drawCalibration = () => {
+    if (!canvas || !captured) return;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    const padding = 22;
+    const scale = Math.min((canvas.width - padding * 2) / captured.width, (canvas.height - padding * 2) / captured.height);
+    const drawW = captured.width * scale;
+    const drawH = captured.height * scale;
+    const offsetX = (canvas.width - drawW) / 2;
+    const offsetY = (canvas.height - drawH) / 2;
+    imageBox = { scale, offsetX, offsetY, drawW, drawH };
+    context.fillStyle = '#05070a';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(captured, offsetX, offsetY, drawW, drawH);
+    context.strokeStyle = 'rgba(255,157,46,.9)';
+    context.lineWidth = 2;
+    context.beginPath();
+    sourcePoints.forEach((point, index) => {
+      const x = offsetX + point[0] * scale;
+      const y = offsetY + point[1] * scale;
+      if (index === 0) context.moveTo(x, y);
+      else context.lineTo(x, y);
+    });
+    context.closePath();
+    context.stroke();
+    sourcePoints.forEach((point, index) => {
+      const x = offsetX + point[0] * scale;
+      const y = offsetY + point[1] * scale;
+      context.beginPath();
+      context.arc(x, y, 9, 0, Math.PI * 2);
+      context.fillStyle = index === 0 ? '#ff9d2e' : '#5ad1ff';
+      context.fill();
+      context.strokeStyle = '#fff1d6';
+      context.lineWidth = 2;
+      context.stroke();
+      context.fillStyle = '#081018';
+      context.font = 'bold 11px sans-serif';
+      context.textAlign = 'center';
+      context.textBaseline = 'middle';
+      context.fillText(String(index + 1), x, y + 0.5);
+    });
+  };
+  const screenToImage = (event) => {
+    if (!imageBox) return null;
+    const rect = canvas.getBoundingClientRect();
+    const x = ((event.clientX - rect.left) / rect.width) * canvas.width;
+    const y = ((event.clientY - rect.top) / rect.height) * canvas.height;
+    return [
+      Math.max(0, Math.min(captured.width, (x - imageBox.offsetX) / imageBox.scale)),
+      Math.max(0, Math.min(captured.height, (y - imageBox.offsetY) / imageBox.scale)),
+    ];
+  };
+  const modal = openModal({
+    title: 'Калибровка камеры по 4 маркерам',
+    body,
+    wide: true,
+    buttons: [
+      { label: 'Отмена', kind: 'ghost' },
+      {
+        label: 'Снять кадр',
+        kind: 'ghost',
+        onClick: () => {
+          const video = body.querySelector('#camera-cal-video');
+          if (!video.videoWidth) {
+            toast('Кадр ещё не готов', 'error');
+            return false;
+          }
+          captured = document.createElement('canvas');
+          captured.width = video.videoWidth;
+          captured.height = video.videoHeight;
+          captured.getContext('2d').drawImage(video, 0, 0);
+          sourcePoints = [[0, 0], [captured.width, 0], [captured.width, captured.height], [0, captured.height]];
+          canvas = body.querySelector('#camera-cal-canvas');
+          context = canvas.getContext('2d');
+          canvas.style.display = 'block';
+          video.style.display = 'none';
+          drawCalibration();
+          return false;
+        },
+      },
+      {
+        label: 'Наложить на стол',
+        kind: 'accent',
+        onClick: async () => {
+          if (!captured || sourcePoints.length !== 4) {
+            toast('Сначала снимите кадр', 'error');
+            return false;
+          }
+          const destination = [[0, 0], [S.doc.w, 0], [S.doc.w, S.doc.h], [0, S.doc.h]];
+          const homography = fitAffineHomography(sourcePoints, destination);
+          if (!homography) {
+            toast('Точки вырождены', 'error', 'Расставьте четыре точки по углам, не в линию.');
+            return false;
+          }
+          try {
+            const image = await loadImage(captured.toDataURL('image/png'));
+            S.camera = {
+              visible: true,
+              dataUrl: captured.toDataURL('image/png'),
+              homography,
+              opacity: clamp(numberValue(body.querySelector('#camera-opacity').value, 35), 5, 85) / 100,
+              image,
+            };
+            requestDraw();
+            toast('Камера совмещена со столом', 'ok', 'Слой камеры можно скрыть в меню «Вид».');
+          } catch (error) {
+            toast('Не удалось наложить камеру', 'error', error.message);
+            return false;
+          }
+        },
+      },
+    ],
+    onMount: ({ body: content }) => {
+      const video = content.querySelector('#camera-cal-video');
+      video.srcObject = stream;
+      video.play().catch(() => {});
+      const canvasEl = content.querySelector('#camera-cal-canvas');
+      canvasEl.addEventListener('pointerdown', (event) => {
+        const point = screenToImage(event);
+        if (!point || !captured) return;
+        let nearest = -1;
+        let distance = 18;
+        sourcePoints.forEach((current, index) => {
+          const screenX = imageBox.offsetX + current[0] * imageBox.scale;
+          const screenY = imageBox.offsetY + current[1] * imageBox.scale;
+          const rect = canvasEl.getBoundingClientRect();
+          const px = ((event.clientX - rect.left) / rect.width) * canvasEl.width;
+          const py = ((event.clientY - rect.top) / rect.height) * canvasEl.height;
+          const d = Math.hypot(px - screenX, py - screenY);
+          if (d < distance) {
+            distance = d;
+            nearest = index;
+          }
+        });
+        if (nearest >= 0) {
+          dragIndex = nearest;
+          canvasEl.setPointerCapture(event.pointerId);
+        }
+      });
+      canvasEl.addEventListener('pointermove', (event) => {
+        if (dragIndex < 0) return;
+        const point = screenToImage(event);
+        if (point) {
+          sourcePoints[dragIndex] = point;
+          drawCalibration();
+        }
+      });
+      const stopDrag = () => { dragIndex = -1; };
+      canvasEl.addEventListener('pointerup', stopDrag);
+      canvasEl.addEventListener('pointercancel', stopDrag);
+      content.querySelector('#camera-opacity').addEventListener('input', () => {});
+    },
+    onClose: () => stream.getTracks().forEach((track) => track.stop()),
+  });
+  return modal;
+}
+
 async function openTraceDialog(object) {
   const layer = layerById(object.layerId) || activeLayer();
   const body = document.createElement('div');
@@ -3816,6 +4106,8 @@ function openNestDialog() {
       <label class="field"><span>Объектов</span><div class="chip" style="border-radius:7px;padding:6px 8px">${objects.length}</div></label>
     </div>
     <label class="check" style="margin-top:9px"><input id="nest-rotate" type="checkbox" checked> Разрешить поворот на 90°</label>
+    <label class="check" style="margin-top:6px"><input id="nest-polygon" type="checkbox" checked> Полигональная проверка пересечений (no-fit, медленнее)</label>
+    <div class="dialog-note">Полигональный режим проверяет реальные контуры, а не только прямоугольники. Для десятков сложных деталей раскладка может занять несколько секунд.</div>
     <div class="dialog-note">Будут перемещены ${selected.length ? 'выделенные объекты' : 'все объекты макета'}. Не поместившиеся останутся на месте, в отчёте будет предупреждение.</div>`;
   openModal({
     title: 'Разложить на столе',
@@ -3828,7 +4120,10 @@ function openNestDialog() {
         onClick: ({ body: content }) => {
           const gap = clamp(numberValue(content.querySelector('#nest-gap').value, 3), 0, 50);
           const rotate = content.querySelector('#nest-rotate').checked;
-          const result = nestGrid(objects, S.doc.w, S.doc.h, { gap, rotations: rotate ? [0, 90] : [0] });
+          const polygonMode = content.querySelector('#nest-polygon').checked;
+          const result = polygonMode
+            ? nestPolygons(objects, S.doc.w, S.doc.h, { gap, rotations: rotate ? [0, 90, 180, 270] : [0], grid: 2 })
+            : nestGrid(objects, S.doc.w, S.doc.h, { gap, rotations: rotate ? [0, 90] : [0] });
           if (!result.placed.length) {
             toast('Не удалось разложить объекты', 'error', 'Возможно, деталь больше стола.');
             return false;
@@ -4190,6 +4485,44 @@ function openTextDialog(existing = null, atWorld = null) {
   });
 }
 
+function openFocusMapDialog() {
+  const map = S.doc.settings.focusMap || {};
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <p>Z-поправка в четырёх углах стола. LUCH интерполирует её по площади и вставляет Z в рабочие ходы.</p>
+    <div class="form-grid">
+      <label class="field"><span>Передний левый, Z</span><input id="focus-z00" type="number" step="0.01" value="${map.z00 ?? 0}"></label>
+      <label class="field"><span>Передний правый, Z</span><input id="focus-z10" type="number" step="0.01" value="${map.z10 ?? 0}"></label>
+      <label class="field"><span>Задний правый, Z</span><input id="focus-z11" type="number" step="0.01" value="${map.z11 ?? 0}"></label>
+      <label class="field"><span>Задний левый, Z</span><input id="focus-z01" type="number" step="0.01" value="${map.z01 ?? 0}"></label>
+    </div>
+    <label class="check" style="margin-top:10px"><input id="focus-enabled" type="checkbox" ${map.enabled ? 'checked' : ''}> Включить карту фокуса</label>
+    <div class="dialog-note">Это не измерение поверхности: задайте Z по краям материала вручную или по щупу. Начните с сухого прогона без лазера.</div>`;
+  openModal({
+    title: 'Карта фокуса',
+    body,
+    buttons: [
+      { label: 'Отмена', kind: 'ghost' },
+      {
+        label: 'Применить',
+        kind: 'accent',
+        onClick: ({ body: content }) => {
+          commitDoc('Карта фокуса', () => {
+            S.doc.settings.focusMap = {
+              enabled: content.querySelector('#focus-enabled').checked,
+              z00: numberValue(content.querySelector('#focus-z00').value, 0),
+              z10: numberValue(content.querySelector('#focus-z10').value, 0),
+              z11: numberValue(content.querySelector('#focus-z11').value, 0),
+              z01: numberValue(content.querySelector('#focus-z01').value, 0),
+            };
+          });
+          toast('Карта фокуса обновлена', 'ok');
+        },
+      },
+    ],
+  });
+}
+
 function openCalibrationDialog() {
   const body = document.createElement('div');
   body.innerHTML = `
@@ -4280,6 +4613,83 @@ function openWorkareaDialog() {
   });
 }
 
+const pluginHost = createPluginApi({
+  getDoc: () => S.doc,
+  getSelection: () => [...S.selection],
+  addObjects: (objects) => {
+    if (!Array.isArray(objects) || !objects.length) return;
+    const before = cloneDoc();
+    S.doc.objects.push(...objects);
+    S.selection = objects.map((object) => object.id);
+    pushUndo(before, 'Плагин');
+    afterChange();
+  },
+  addPath: (subs, name = 'Плагин') => {
+    const layer = activeLayer();
+    const object = createPathObject({ subs, layerId: layer.id, name });
+    const before = cloneDoc();
+    S.doc.objects.push(object);
+    S.selection = [object.id];
+    pushUndo(before, 'Плагин');
+    afterChange();
+    return object;
+  },
+  toast,
+  refresh: () => afterChange(),
+});
+window.LUCHPlugins = pluginHost;
+
+function openPluginsDialog() {
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <p>Плагины регистрируются через <code>LUCHPlugins.registerTool({ id, name, run })</code>. API доступен в консоли разработчика и в локальных расширениях.</p>
+    <pre class="code-block" style="white-space:pre-wrap">LUCHPlugins.registerTool({
+  id: 'frame', name: 'Рамка',
+  run: ({ addPath, getDoc, toast }) => {
+    const r = 10;
+    addPath([{ closed: true, pts: [[r,r],[getDoc().w-r,r],[getDoc().w-r,getDoc().h-r],[r,getDoc().h-r]] }], 'Рамка');
+    toast('Рамка добавлена', 'ok');
+  }
+});</pre>
+    <div class="card"><div class="card-title">Зарегистрированные инструменты</div><div id="plugin-list" class="tiny dim">—</div></div>
+    <div class="dialog-note">Плагин получает управляемый API и не должен обращаться к DOM напрямую. Запускайте только свой код.</div>`;
+  openModal({
+    title: 'Плагины',
+    body,
+    wide: true,
+    buttons: [{ label: 'Закрыть', kind: 'accent' }],
+    onMount: ({ body: content }) => {
+      const list = content.querySelector('#plugin-list');
+      const render = () => {
+        const items = pluginHost.list();
+        if (!items.tools.length && !items.macros.length) {
+          list.innerHTML = '<span>Пока нет плагинов. Зарегистрируйте инструмент через консоль и нажмите «Обновить».</span>';
+          return;
+        }
+        list.innerHTML = items.tools.map((id) => `<div class="stat-line"><span>${escapeHtml(id)}</span><button class="btn ghost" data-run="${escapeHtml(id)}">Запустить</button></div>`).join('');
+        list.querySelectorAll('[data-run]').forEach((button) => {
+          button.addEventListener('click', async () => {
+            try {
+              await pluginHost.runTool(button.dataset.run, {});
+              render();
+            } catch (error) {
+              toast('Ошибка плагина', 'error', error.message);
+            }
+          });
+        });
+      };
+      content.querySelector('#plugin-list').addEventListener('dblclick', render);
+      const refresh = document.createElement('button');
+      refresh.className = 'btn ghost';
+      refresh.textContent = 'Обновить';
+      refresh.style.marginTop = '8px';
+      refresh.addEventListener('click', render);
+      content.appendChild(refresh);
+      render();
+    },
+  });
+}
+
 function openShortcuts() {
   openModal({
     title: 'Горячие клавиши',
@@ -4319,7 +4729,7 @@ function openAbout() {
     body: `
       <div style="display:flex;gap:14px;align-items:center;margin-bottom:12px">
         <span>${LOGO}</span>
-        <div><div style="font-size:16px;font-weight:600">LUCH 2.2</div><div class="dim tiny">бесплатный редактор для лазерной резки и гравировки</div></div>
+        <div><div style="font-size:16px;font-weight:600">LUCH 2.3</div><div class="dim tiny">бесплатный редактор для лазерной резки и гравировки</div></div>
       </div>
       <p>Локальное приложение для подготовки макетов и G-code под GRBL-станки. Без подписки и облака: все файлы остаются на компьютере.</p>
       <p class="tiny dim">Поддерживается импорт SVG, DXF и растровых изображений; слои с мощностью, скоростью, проходами и заливкой; булевы операции; предпросмотр; отправка по Web Serial.</p>
@@ -4445,6 +4855,9 @@ function viewMenuItems() {
     { label: S.grid ? 'Скрыть сетку' : 'Показать сетку', icon: 'grid', action: toggleGrid },
     { label: S.snap ? 'Отключить привязку' : 'Включить привязку', action: toggleSnap },
     { separator: true },
+    { label: S.camera.visible ? 'Скрыть камеру' : 'Показать камеру', icon: 'image', action: () => { S.camera.visible = !S.camera.visible; requestDraw(); } },
+    { label: 'Калибровка камеры…', icon: 'image', action: openCameraCalibrationDialog },
+    { separator: true },
     { label: 'Симуляция', shortcut: 'Ctrl+P', icon: 'play', action: startPreview },
     { label: 'Панель станка', icon: 'device', action: () => setTab('device') },
   ];
@@ -4454,6 +4867,7 @@ function helpMenuItems() {
   return [
     { label: 'Справка' },
     { label: 'Горячие клавиши', shortcut: 'F1', icon: 'help', action: openShortcuts },
+    { label: 'Плагины…', icon: 'zap', action: openPluginsDialog },
     { label: 'О программе', icon: 'zap', action: openAbout },
   ];
 }
@@ -4598,7 +5012,7 @@ const IMPORT_EXTENSIONS = ['svg', 'svgz', 'dxf', 'plt', 'hpgl', 'pdf', 'ai', 'ep
 const IMPORT_FILTERS = [
   { name: 'Все поддерживаемые', extensions: IMPORT_EXTENSIONS },
   { name: 'Векторные', extensions: ['svg', 'svgz', 'dxf', 'plt', 'hpgl', 'pdf', 'ai', 'eps'] },
-  { name: 'Изображения', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] },
+  { name: 'Изображения', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff'] },
   { name: 'Все файлы', extensions: ['*'] },
 ];
 
@@ -4839,10 +5253,7 @@ async function importPayload(payload) {
     openProjectContent(decodeBytes(bytes), name, payload.path || null);
     return;
   }
-  if (extension === 'tif' || extension === 'tiff') {
-    throw new Error('TIFF пока не поддерживается браузером. Сохраните изображение как PNG или JPG.');
-  }
-  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(extension)) {
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff'].includes(extension)) {
     await addImageData(payload.dataUrl, name, null);
     return;
   }
@@ -5136,6 +5547,7 @@ function resetProject(doc, options = {}) {
   if (S.preview.active) closePreview();
   S.doc = normalizeDoc(doc);
   S.projectPath = null;
+  S.camera.visible = false;
   S.selection = [];
   S.history.undo = [];
   S.history.redo = [];
@@ -5369,6 +5781,71 @@ function renderConsoleHtml() {
     .join('');
 }
 
+function openHardwareTestDialog() {
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <p>Пошаговая проверка станка. Физическую безопасность и луч обеспечивает оператор — LUCH только отправляет команды.</p>
+    <div class="dialog-note">Наденьте защитные очки. Уберите руки от каретки. Для импульса положите тестовую пластину/фанеру под лазер и включите вытяжку.</div>
+    <div class="stat-line"><span>Соединение</span><b>${serial.connected ? 'подключено' : 'нет'}</b></div>
+    <div class="stat-line"><span>Состояние</span><b>${escapeHtml(serial.status?.state || '—')}</b></div>
+    <div class="btn-grid" style="margin-top:8px">
+      <button class="btn ghost" data-test="status">Статус ?</button>
+      <button class="btn ghost" data-test="jog" ${serial.connected ? '' : 'disabled'}>Jog X +10 мм</button>
+      <button class="btn ghost" data-test="home" ${serial.connected ? '' : 'disabled'}>Домой</button>
+      <button class="btn ghost" data-test="unlock" ${serial.connected ? '' : 'disabled'}>Разблокировать</button>
+      <button class="btn ghost" data-test="pulse" ${serial.connected ? '' : 'disabled'}>Импульс 1% / 100 мс</button>
+      <button class="btn ghost" data-test="log">Сохранить лог</button>
+    </div>
+    <div class="dialog-note">Импульс выполняется на мощности 1% от $30. Если лазер не реагирует — проверьте $30, режим M3/M4, аварийную цепь и подключение.</div>`;
+  openModal({
+    title: 'Тест станка и лазера',
+    body,
+    wide: true,
+    buttons: [{ label: 'Закрыть', kind: 'accent' }],
+    onMount: ({ body: content }) => {
+      content.querySelectorAll('[data-test]').forEach((button) => {
+        button.addEventListener('click', async () => {
+          const action = button.dataset.test;
+          try {
+            if (action === 'status') {
+              await serial.poll();
+              toast('Статус запрошен', 'info', serial.status?.state || '');
+            } else if (action === 'jog') {
+              await serial.jog('X', 10, 1000);
+              toast('Jog X+10 отправлен', 'ok');
+            } else if (action === 'home') {
+              await serial.home();
+            } else if (action === 'unlock') {
+              await serial.unlock();
+            } else if (action === 'pulse') {
+              const ok = await confirmDialog({
+                title: 'Импульс лазера?',
+                message: 'Лазер включится на 1% примерно на 100 мс. Убедитесь, что под головкой тестовая пластина, крышка закрыта, очки надеты.',
+                confirmLabel: 'Импульс',
+                danger: true,
+              });
+              if (ok) {
+                await serial.sendProgram('G21\nG90\nM3 S10\nG4 P0.1\nM5\n');
+                toast('Импульс выполнен', 'ok', 'Проверьте точку на пластине.');
+              }
+            } else if (action === 'log') {
+              const text = S.deviceLogs.map((entry) => `[${new Date(entry.at).toISOString()}] ${entry.kind}: ${entry.text}`).join('\n');
+              const result = await saveTextPayload(text, {
+                defaultName: `luch-device-${new Date().toISOString().slice(0, 10)}.log`,
+                title: 'Сохранить лог станка',
+                filters: [{ name: 'Журнал', extensions: ['log', 'txt'] }],
+              });
+              if (!result?.canceled) toast('Лог сохранён', 'ok');
+            }
+          } catch (error) {
+            toast('Команда не выполнена', 'error', error.message);
+          }
+        });
+      });
+    },
+  });
+}
+
 function renderDevice(body) {
   if (!body) return;
   const connected = serial.connected;
@@ -5412,6 +5889,7 @@ function renderDevice(body) {
         <button id="device-zero" class="btn ghost" ${connected ? '' : 'disabled'}>Ноль здесь</button>
         <button id="device-frame" class="btn ghost" ${connected && !busy ? '' : 'disabled'}>${icon('target', 13)} Рамка</button>
       </div>
+      <button id="device-test" class="btn ghost" style="width:100%;margin-top:6px">Проверка станка и лазера…</button>
     </div>
     <div class="card">
       <div class="card-title">Консоль</div>
@@ -5434,6 +5912,7 @@ function renderDevice(body) {
   });
   on($('#device-send'), 'click', sendProgramToDevice);
   on($('#device-home'), 'click', () => serial.home().catch((error) => toast('Команда не выполнена', 'error', error.message)));
+  on($('#device-test'), 'click', openHardwareTestDialog);
   on($('#device-unlock'), 'click', () => serial.unlock().catch((error) => toast('Команда не выполнена', 'error', error.message)));
   on($('#device-zero'), 'click', () => serial.zero().catch((error) => toast('Команда не выполнена', 'error', error.message)));
   on($('#jog-zero'), 'click', () => serial.zero().catch((error) => toast('Команда не выполнена', 'error', error.message)));
@@ -6164,7 +6643,7 @@ function initialize() {
   }
   document.title = `${S.doc.name || 'Новый макет'} — LUCH`;
   window.__LUCH__ = {
-    version: '2.2.0',
+    version: '2.3.0',
     state: S,
     get doc() {
       return S.doc;
@@ -6230,7 +6709,10 @@ function initialize() {
     openVariableDataDialog,
     openTraceDialog,
     openCameraDialog,
+    openCameraCalibrationDialog,
     openCalibrationDialog,
+    openFocusMapDialog,
+    openPluginsDialog,
     screenOf: (x, y) => worldToScreen(x, y),
     worldOf: (x, y) => screenToWorld(x, y),
   };

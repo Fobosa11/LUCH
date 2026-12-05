@@ -12,16 +12,18 @@ import { importHpgl } from '../src/core/hpgl.js';
 import { importEps } from '../src/core/eps.js';
 import { ensureCurve, smoothAnchors, flattenSub, splitCurveSegment } from '../src/core/bezier.js';
 import { createPowerSpeedCalibrationDoc, createKerfTestDoc } from '../src/core/calibration.js';
-import { createTabs, nestGrid, calculateUtilization, nearestNeighborOrder } from '../src/core/cutting.js';
+import { createTabs, nestGrid, nestPolygons, calculateUtilization, nearestNeighborOrder } from '../src/core/cutting.js';
 import { parseCsv, expandTemplate } from '../src/core/data.js';
 import { traceBinaryContours } from '../src/core/vectorize.js';
 import { fitAffineHomography, transformCameraPoint } from '../src/core/camera.js';
-import { buildFocusMap, interpolateFocusZ, rotaryAxisGcode } from '../src/core/zaxis.js';
+import { buildFocusMap, interpolateFocusZ, rotaryAxisGcode, focusZAt, rotaryAxisValue } from '../src/core/zaxis.js';
 import { postprocessGcode, POSTPROCESSORS } from '../src/core/postprocess.js';
 import { SpatialIndex, chunkGcode } from '../src/core/performance.js';
 import { createPluginApi } from '../src/core/plugins.js';
 import { analyzeJobSafety, calculateJobCost } from '../src/core/safety.js';
 import { LaserSerial } from '../src/serial.js';
+import { decodeTiff } from '../src/core/tiff.js';
+import { applyMachineProfile, MACHINE_PROFILES } from '../src/core/machine.js';
 
 let passed = 0;
 let failed = 0;
@@ -465,6 +467,83 @@ test('карта фокуса и ротационная ось дают знач
   assert.equal(interpolateFocusZ(map, 0, 0), -1);
   const gcode = rotaryAxisGcode(90, 40);
   assert.ok(gcode.startsWith('G1 A'));
+});
+test('билинейная карта фокуса и ротационный G-code', () => {
+  const doc = demoDoc();
+  doc.settings.focusMap = { enabled: true, z00: 0, z10: 2, z11: 4, z01: 2 };
+  doc.settings.rotary = { enabled: true, diameter: 50, units: 'deg' };
+  const plan = buildPlan(doc);
+  assert.ok(plan.moves.filter((move) => move.on).every((move) => typeof move.z === 'number'));
+  const text = serializePlan(plan, doc);
+  assert.ok(text.includes(' Z'));
+  assert.ok(text.split('\n').some((line) => line.startsWith('G1 X') && line.includes(' A')));
+  assert.ok(!text.split('\n').some((line) => line.startsWith('G1 X') && line.includes(' Y')));
+  assert.ok(focusZAt(doc.settings, 0, 0, doc.w, doc.h) === 0);
+  assert.ok(focusZAt(doc.settings, doc.w, doc.h, doc.w, doc.h) === 4);
+  assert.ok(rotaryAxisValue(Math.PI * 50, 50, 'deg') > 359);
+});
+test('полигональная раскладка не накладывает детали', () => {
+  const doc = createDoc();
+  doc.w = 100;
+  doc.h = 100;
+  for (let i = 0; i < 3; i++) {
+    doc.objects.push(createPathObject({
+      subs: rectangle(40, 20).subs,
+      layerId: doc.layers[0].id,
+      name: `Деталь ${i}`,
+      matrix: [1, 0, 0, 1, 0, 0],
+    }));
+  }
+  const result = nestPolygons(doc.objects, doc.w, doc.h, { gap: 3, grid: 2, rotations: [0, 90] });
+  assert.equal(result.placed.length, 3);
+  for (let i = 0; i < result.placed.length; i++) {
+    for (let j = i + 1; j < result.placed.length; j++) {
+      const a = result.placed[i].bbox;
+      const b = result.placed[j].bbox;
+      const overlap = a.minX < b.maxX - 1e-6 && b.minX < a.maxX - 1e-6 && a.minY < b.maxY - 1e-6 && b.minY < a.maxY - 1e-6;
+      assert.ok(!overlap, `детали ${i}/${j} пересекаются`);
+    }
+  }
+  assert.ok(result.utilization > 0);
+});
+test('TIFF без сжатия читается в RGBA', () => {
+  const entries = [
+    [256, 3, 1, 2], [257, 3, 1, 2], [258, 3, 1, 8], [259, 3, 1, 1],
+    [262, 3, 1, 1], [273, 4, 1, 0], [277, 3, 1, 1], [278, 4, 1, 2],
+    [279, 4, 1, 4], [284, 3, 1, 1],
+  ];
+  const dataOffset = 8 + 2 + entries.length * 12 + 4;
+  entries[5][3] = dataOffset;
+  const bytes = new Uint8Array(dataOffset + 4);
+  const view = new DataView(bytes.buffer);
+  bytes.set([0x49, 0x49, 42, 0]);
+  view.setUint32(4, 8, true);
+  view.setUint16(8, entries.length, true);
+  entries.forEach(([tag, type, count, value], index) => {
+    const offset = 10 + index * 12;
+    view.setUint16(offset, tag, true);
+    view.setUint16(offset + 2, type, true);
+    view.setUint32(offset + 4, count, true);
+    if (type === 3) view.setUint16(offset + 8, value, true);
+    else view.setUint32(offset + 8, value, true);
+  });
+  bytes.set([0, 64, 128, 255], dataOffset);
+  const decoded = decodeTiff(bytes);
+  assert.equal(decoded.width, 2);
+  assert.equal(decoded.height, 2);
+  assert.equal(decoded.data[0], 0);
+  assert.equal(decoded.data[4], 64);
+  assert.equal(decoded.data[8], 128);
+  assert.equal(decoded.data[12], 255);
+});
+test('профиль CNC3040 Pro задаёт T8 и 400 шагов/мм', () => {
+  const doc = createDoc();
+  assert.ok(applyMachineProfile(doc, 'cnc3040-pro'));
+  assert.equal(doc.w, 400);
+  assert.equal(doc.h, 300);
+  assert.equal(doc.settings.stepsPerMmX, 400);
+  assert.equal(doc.settings.rotary.enabled, false);
+  assert.equal(MACHINE_PROFILES['cnc3040-pro'].hardware.screws, 'T8, ход 8 мм/об');
 });
 test('postprocessor поддерживает Marlin и не выдаёт фальшивый Ruida', () => {
   const grbl = 'G21\nG90\nM4 S500\nG1 X10 Y10\nM5';

@@ -2,6 +2,7 @@
 // Профили: оттенки серого, порог, Jarvis, Stucki, Atkinson, Floyd–Steinberg,
 // Sierra, Burkes, Smart, Halftone, Newsprint, Sketch.
 import { apply } from './matrix.js';
+import { looksLikeTiff, tiffToDataUrl, tiffBytesFromBase64 } from './tiff.js';
 
 const imageCache = new Map();
 const rasterCache = new Map();
@@ -28,10 +29,20 @@ export function profileInfo(id) {
 export function loadImage(src) {
   if (imageCache.has(src)) return imageCache.get(src);
   const promise = new Promise((resolve, reject) => {
+    let source = src;
+    try {
+      if (typeof src === 'string' && /^data:(image\/tiff|image\/x-tiff|application\/octet-stream)/i.test(src)) {
+        const bytes = tiffBytesFromBase64(src);
+        if (looksLikeTiff(bytes)) source = tiffToDataUrl(bytes);
+      }
+    } catch (error) {
+      reject(new Error(`TIFF: ${error.message}`));
+      return;
+    }
     const img = new Image();
     img.onload = () => resolve(img);
     img.onerror = () => reject(new Error('Не удалось открыть изображение'));
-    img.src = src;
+    img.src = source;
   });
   imageCache.set(src, promise);
   return promise;

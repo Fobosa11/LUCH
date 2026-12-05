@@ -139,7 +139,7 @@ function registerFileHandlers() {
   ipcMain.handle('file:openImage', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
       title: 'Открыть изображение',
-      filters: [{ name: 'Изображения', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+      filters: [{ name: 'Изображения', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff'] }],
       properties: ['openFile'],
     });
     if (result.canceled || !result.filePaths?.length) return { canceled: true };

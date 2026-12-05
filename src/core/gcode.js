@@ -3,6 +3,7 @@ import { groupRings, sub, transformSubs, bboxOfSubs } from './geometry.js';
 import { fillPolygons } from './fill.js';
 import { offsetSubs } from './offset.js';
 import { createTabs } from './cutting.js';
+import { focusZAt, rotaryAxisValue } from './zaxis.js';
 
 export function fmtNumber(value, digits = 2) {
   const rounded = Number(value.toFixed(digits));
@@ -381,6 +382,12 @@ export function buildPlan(doc, options = {}) {
     travel(Number(settings.startX) || 0, Number(settings.startY) || 0);
   }
 
+  if (settings.focusMap?.enabled) {
+    for (const move of moves) {
+      if (!move.on) continue;
+      move.z = focusZAt(settings, (move.x0 + move.x1) / 2, (move.y0 + move.y1) / 2, doc.w, doc.h);
+    }
+  }
   applyCornerCompensation(moves, doc);
 
   const stats = computeStats(moves, doc);
@@ -539,7 +546,9 @@ export function buildThermalMap(moves, doc, options = {}) {
   }
   for (const dose of grid.values()) if (dose > 0.72) hotCount++;
   const warnings = [];
-  if (hotCount > 0) warnings.push(`Тепловой профиль: возможен перегрев в ${hotCount} областях`);
+  if (grid.size && hotCount / grid.size > 0.02) {
+    warnings.push(`Тепловой профиль: возможен перегрев в ${hotCount} областях — проверьте тёмные и перекрытые участки`);
+  }
   return { cellSize, grid, maxDose, hotCount, warnings };
 }
 
@@ -573,6 +582,12 @@ export function serializePlan(plan, doc, options = {}) {
   let lastLayer = null;
   let lastPass = null;
   let zOffset = 0;
+  let lastZ = null;
+  const rotary = settings.rotary?.enabled ? settings.rotary : null;
+  const focus = settings.focusMap?.enabled ? settings.focusMap : null;
+  const rotaryPart = (y) => rotary
+    ? `A${fmtNumber(rotaryAxisValue(y, rotary.diameter, rotary.units))}`
+    : `Y${fmtNumber(y)}`;
 
   const resetZ = () => {
     if (zOffset > 0) {
@@ -621,7 +636,11 @@ export function serializePlan(plan, doc, options = {}) {
         }
       }
       const feed = Math.max(1, Math.round(move.speed));
-      const parts = [`G1 X${fmtNumber(move.x1)} Y${fmtNumber(move.y1)}`];
+      const parts = [`G1 X${fmtNumber(move.x1)} ${rotaryPart(move.y1)}`];
+      if (focus && move.z != null && (lastZ == null || Math.abs(move.z - lastZ) > 1e-4)) {
+        parts.push(`Z${fmtNumber(move.z, 3)}`);
+        lastZ = move.z;
+      }
       const effectiveS = move.effectiveS ?? move.s;
       if (laserMode === 'M4' && effectiveS !== lastS) parts.push(`S${effectiveS}`);
       if (feed !== lastFeed) parts.push(`F${feed}`);
@@ -635,7 +654,7 @@ export function serializePlan(plan, doc, options = {}) {
         lastS = 0;
       }
       const feed = Math.max(1, Math.round(move.speed || settings.rapid || 6000));
-      const parts = [`G0 X${fmtNumber(move.x1)} Y${fmtNumber(move.y1)}`];
+      const parts = [`G0 X${fmtNumber(move.x1)} ${rotaryPart(move.y1)}`];
       if (feed !== lastFeed && settings.emitRapidFeed !== false) parts.push(`F${feed}`);
       lines.push(parts.join(' '));
       lastFeed = feed;
@@ -645,7 +664,9 @@ export function serializePlan(plan, doc, options = {}) {
 
   resetZ();
   lines.push('M5 ; лазер выключен');
-  if (settings.returnToOrigin !== false) lines.push(`G0 X${fmtNumber(Number(settings.startX) || 0)} Y${fmtNumber(Number(settings.startY) || 0)}`);
+  if (settings.returnToOrigin !== false) {
+    lines.push(`G0 X${fmtNumber(Number(settings.startX) || 0)} ${rotaryPart(Number(settings.startY) || 0)}`);
+  }
   lines.push('; Конец программы');
   return lines.join('\n') + '\n';
 }

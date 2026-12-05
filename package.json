@@ -1,6 +1,6 @@
 {
   "name": "luch-studio",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
   "description": "LUCH — бесплатный редактор макетов для лазерной резки и гравировки",
@@ -12,6 +12,7 @@
     "dist": "node build.mjs && electron-builder --win portable --x64",
     "test": "node tests/core.test.mjs",
     "test:ui": "node tools/test-ui.mjs",
+    "cli": "node tools/luch-cli.mjs",
     "shots": "node tools/screenshots.mjs"
   },
   "dependencies": {
