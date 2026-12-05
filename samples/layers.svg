@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120mm" height="80mm" viewBox="0 0 120 80">
+  <g id="outer" data-name="Резка"><rect x="10" y="10" width="100" height="60" rx="5" fill="none" stroke="#ff0000" stroke-width="0.4"/></g>
+  <g id="engrave" data-name="Гравировка"><circle cx="60" cy="40" r="20" fill="#0000ff"/><path d="M30 70 L90 70" fill="none" stroke="#0000ff" stroke-width="0.5"/></g>
+  <g id="score" data-name="Разметка"><path d="M25 25 L95 55 M95 25 L25 55" fill="none" stroke="#ffd24d" stroke-width="0.3"/></g>
+</svg>

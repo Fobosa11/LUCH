@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline' blob:; worker-src blob:; connect-src 'self' data: blob:">
+<title>LUCH — лазерная студия</title>
+<style>/*__STYLES__*/</style>
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand">
+      <span id="brand-logo"></span>
+      <span class="brand-text"><b>LUCH</b><i>лазерная студия</i></span>
+    </div>
+    <label class="doc-title">
+      <input id="doc-name" value="Новый макет" spellcheck="false" title="Название макета">
+      <span class="doc-dirty" id="doc-dirty" title="Есть несохранённые изменения"></span>
+    </label>
+    <nav class="menubar">
+      <button data-menu="file">Файл</button>
+      <button data-menu="edit">Правка</button>
+      <button data-menu="view">Вид</button>
+      <button data-menu="help">Справка</button>
+    </nav>
+    <div class="top-right">
+      <button id="btn-undo" class="icon-btn" title="Отменить · Ctrl+Z"></button>
+      <button id="btn-redo" class="icon-btn" title="Повторить · Ctrl+Y"></button>
+      <span class="divider"></span>
+      <button id="btn-import" class="btn ghost">Импорт</button>
+      <button id="btn-save" class="btn ghost">Сохранить</button>
+      <button id="btn-sim" class="btn accent">Симуляция</button>
+      <button id="btn-device" class="btn ghost device-btn">Станок<span id="device-dot" class="dot"></span></button>
+      <button id="btn-help" class="icon-btn" title="Горячие клавиши"></button>
+    </div>
+  </header>
+
+  <div id="shell">
+    <aside id="left">
+      <section class="panel tools-panel">
+        <div class="section-head"><span>Инструменты</span><em id="tool-hint">V</em></div>
+        <div id="tools" class="tool-grid"></div>
+        <div id="tool-options" class="tool-options"></div>
+      </section>
+      <section class="panel layers-panel">
+        <div class="section-head">
+          <span>Слои</span>
+          <div class="head-actions">
+            <button id="layer-add" class="mini-icon" title="Добавить слой">+</button>
+            <button id="layer-up" class="mini-icon" title="Выше в порядке резки">↑</button>
+            <button id="layer-down" class="mini-icon" title="Ниже в порядке резки">↓</button>
+            <button id="layer-delete" class="mini-icon danger" title="Удалить слой">×</button>
+          </div>
+        </div>
+        <div id="layer-list" class="layer-list"></div>
+      </section>
+      <section class="panel objects-panel">
+        <div class="section-head">
+          <span>Объекты <em id="objects-count">0</em></span>
+          <button id="object-clear" class="mini-icon" title="Удалить выделенные">⌫</button>
+        </div>
+        <div id="object-list" class="object-list"></div>
+      </section>
+    </aside>
+
+    <main id="stage">
+      <div id="stage-top">
+        <div class="chips">
+          <span class="chip" id="chip-bed">Стол 300 × 200 мм</span>
+          <span class="chip" id="chip-layer">Слой: Резка</span>
+        </div>
+        <div class="stage-actions">
+          <button id="toggle-grid" class="mini-btn active" title="Показать сетку">Сетка</button>
+          <button id="toggle-snap" class="mini-btn active" title="Привязка к сетке (Alt — временно отключить)">Привязка 1 мм</button>
+        </div>
+      </div>
+      <div id="canvas-wrap">
+        <canvas id="view"></canvas>
+        <div id="empty" class="empty-state">
+          <div class="empty-icon" id="empty-icon"></div>
+          <h2>Начните макет</h2>
+          <p>Импортируйте SVG или DXF, добавьте фигуры и текст.<br>LUCH подготовит программу для GRBL-станка.</p>
+          <div class="empty-actions">
+            <button id="empty-import" class="btn accent">Импортировать файл</button>
+            <button id="empty-text" class="btn ghost">Добавить текст</button>
+            <button id="empty-demo" class="btn ghost">Демо-макет</button>
+          </div>
+          <small>Файлы можно просто перетащить в окно</small>
+        </div>
+        <div id="selection-readout" class="selection-readout" hidden></div>
+        <div id="zoombar" class="zoombar">
+          <button id="zoom-out" title="Уменьшить">−</button>
+          <button id="zoom-value" title="Масштаб 1:1">100%</button>
+          <button id="zoom-in" title="Увеличить">+</button>
+          <button id="zoom-fit" title="Вписать стол · Ctrl+0">Вписать</button>
+        </div>
+        <div id="simbar" class="simbar" hidden>
+          <button id="sim-play" class="sim-play" title="Пуск / пауза"></button>
+          <button id="sim-stop" class="sim-small" title="В начало"></button>
+          <input id="sim-range" type="range" min="0" max="1000" value="0">
+          <span id="sim-time" class="sim-time">0:00 / 0:00</span>
+          <label class="sim-speed">×<select id="sim-speed">
+            <option value="1">1</option><option value="5">5</option><option value="10" selected>10</option><option value="25">25</option><option value="50">50</option><option value="100">100</option>
+          </select></label>
+          <button id="sim-close" class="sim-small" title="Закрыть предпросмотр">×</button>
+        </div>
+        <div id="toasts" class="toasts"></div>
+      </div>
+    </main>
+
+    <aside id="right">
+      <div id="right-tabs" class="right-tabs">
+        <button data-tab="props" class="active">Свойства</button>
+        <button data-tab="layer">Слой</button>
+        <button data-tab="materials">Материалы</button>
+        <button data-tab="device">Станок</button>
+      </div>
+      <div id="right-body" class="right-body"></div>
+    </aside>
+  </div>
+
+  <footer id="statusbar">
+    <span id="status-pos">X 0.00 · Y 0.00 мм</span>
+    <span class="status-sep"></span>
+    <span id="status-sel">Ничего не выбрано</span>
+    <span class="spacer"></span>
+    <span id="status-stats">Объектов: 0</span>
+    <span class="status-sep"></span>
+    <span id="status-zoom">100%</span>
+    <span class="version">LUCH 2.0</span>
+  </footer>
+</div>
+
+<div id="modal-root"></div>
+<div id="menu-root"></div>
+
+<input id="file-project" type="file" accept=".luch,application/json" hidden>
+<input id="file-any" type="file" accept=".svg,.svgz,.dxf,.plt,.hpgl,.pdf,.ai,.eps,.png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff" hidden>
+<input id="file-svg" type="file" accept=".svg,.svgz,image/svg+xml" hidden>
+<input id="file-dxf" type="file" accept=".dxf" hidden>
+<input id="file-image" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden>
+
+<!--__SCRIPT__-->
+</body>
+</html>

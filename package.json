@@ -1,0 +1,58 @@
+{
+  "name": "luch-studio",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "LUCH — бесплатный редактор макетов для лазерной резки и гравировки",
+  "author": "LUCH Studio",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "electron .",
+    "dist": "node build.mjs && electron-builder --win portable --x64",
+    "test": "node tests/core.test.mjs",
+    "test:ui": "node tools/test-ui.mjs",
+    "shots": "node tools/screenshots.mjs"
+  },
+  "dependencies": {
+    "polygon-clipping": "0.15.7"
+  },
+  "devDependencies": {
+    "electron": "38.7.2",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.25.12",
+    "playwright-core": "^1.65.1"
+  },
+  "build": {
+    "appId": "ru.luch.studio",
+    "productName": "LUCH",
+    "asar": true,
+    "npmRebuild": false,
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "electron/**/*",
+      "dist/LUCH.html",
+      "assets/icon.png",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "artifactName": "LUCH-${version}-portable.exe"
+    },
+    "portable": {
+      "artifactName": "LUCH-${version}-portable.exe",
+      "requestExecutionLevel": "user"
+    }
+  }
+}
