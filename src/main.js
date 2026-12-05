@@ -49,6 +49,9 @@ import { rasterizeImageObject, rasterPreview, loadImage, IMAGE_PROFILES } from '
 import { pdfToImages, pdfPageCount, base64ToBytes, looksLikePdf } from './core/pdf.js';
 import { openModal, confirmDialog, toast, escapeHtml, anyModalOpen } from './dialogs.js';
 import { LaserSerial } from './serial.js';
+import { createPowerSpeedCalibrationDoc, createKerfTestDoc } from './core/calibration.js';
+import { postprocessGcode, POSTPROCESSORS } from './core/postprocess.js';
+import { analyzeJobSafety } from './core/safety.js';
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -1508,8 +1511,8 @@ function buildTimeline(moves) {
   let t = 0;
   for (const move of moves) {
     const dist = Math.hypot(move.x1 - move.x0, move.y1 - move.y0);
-    const speed = Math.max(1, move.speed || 3000);
-    const dt = (dist / speed) * 60 + (move.on ? 0.02 : 0.008);
+    const speed = Math.max(1, move.actualSpeed || move.speed || 3000);
+    const dt = (dist / speed) * 60 + (move.on ? (S.doc.settings.laserOnDelay || 0) / 1000 : 0.008);
     timeline.push({ move, t0: t, t1: t + dt });
     t += dt;
   }
@@ -1585,6 +1588,19 @@ function drawPreview() {
   const start = worldToScreen(0, 0);
   ctx.save();
   ctx.setTransform(DPR * S.view.scale, 0, 0, -DPR * S.view.scale, DPR * S.view.ox, DPR * S.view.oy);
+  const thermal = S.preview.plan?.thermal;
+  if (thermal?.grid?.size && thermal.maxDose > 0) {
+    const cell = thermal.cellSize;
+    for (const [key, dose] of thermal.grid) {
+      const [cx, cy] = key.split(':').map(Number);
+      const ratio = Math.max(0, Math.min(1, dose / thermal.maxDose));
+      if (ratio < 0.08) continue;
+      const red = Math.round(255 * ratio);
+      const green = Math.round(220 * (1 - ratio));
+      ctx.fillStyle = `rgba(${red}, ${green}, 40, ${0.08 + ratio * 0.32})`;
+      ctx.fillRect(cx * cell, cy * cell, cell, cell);
+    }
+  }
   ctx.lineWidth = Math.max(0.12, 0.9 / S.view.scale);
   ctx.lineCap = 'round';
   for (const [layerId, path] of S.preview.dimPaths) {
@@ -2603,12 +2619,29 @@ function renderDocProperties(body) {
           <option value="M3" ${S.doc.settings.laserMode === 'M3' ? 'selected' : ''}>M3 — постоянная мощность</option>
         </select>
       </label>
+      <label class="field" style="margin-top:7px"><span>Протокол / постпроцессор</span>
+        <select id="set-protocol">
+          <option value="grbl" ${S.doc.settings.protocol === 'grbl' ? 'selected' : ''}>GRBL / GRBL Laser</option>
+          <option value="fluidnc" ${S.doc.settings.protocol === 'fluidnc' ? 'selected' : ''}>FluidNC / ESP3D</option>
+          <option value="lasergrbl" ${S.doc.settings.protocol === 'lasergrbl' ? 'selected' : ''}>LaserGRBL совместимость</option>
+          <option value="marlin" ${S.doc.settings.protocol === 'marlin' ? 'selected' : ''}>Marlin</option>
+          <option value="ruida" ${S.doc.settings.protocol === 'ruida' ? 'selected' : ''}>Ruida/DSP</option>
+        </select>
+      </label>
       <div class="form-grid" style="margin-top:7px">
+        <label class="field"><span>Название профиля станка</span><input id="set-machine-name" type="text" maxlength="80" value="${escapeHtml(S.doc.settings.machineName || 'GRBL станок')}"></label>
+        <label class="field"><span>Max feed X, мм/мин</span><input id="set-feed-x" type="number" min="1" max="30000" step="100" value="${S.doc.settings.maxFeedX ?? 3000}"></label>
+        <label class="field"><span>Max feed Y, мм/мин</span><input id="set-feed-y" type="number" min="1" max="30000" step="100" value="${S.doc.settings.maxFeedY ?? 3000}"></label>
         <label class="field"><span>Максимум S ($30)</span><input id="set-max-s" type="number" min="1" max="100000" step="1" value="${S.doc.settings.maxS}"></label>
         <label class="field"><span>Быстрый ход, мм/мин</span><input id="set-rapid" type="number" min="100" max="30000" step="100" value="${S.doc.settings.rapid}"></label>
+        <label class="field"><span>Ускорение, мм/с²</span><input id="set-acceleration" type="number" min="1" max="50000" step="10" value="${S.doc.settings.acceleration ?? 500}"></label>
+        <label class="field"><span>Junction deviation, мм</span><input id="set-junction" type="number" min="0" max="1" step="0.001" value="${S.doc.settings.junctionDeviation ?? 0.01}"></label>
+        <label class="field"><span>Задержка ON, мс</span><input id="set-laser-on-delay" type="number" min="0" max="5" step="0.1" value="${S.doc.settings.laserOnDelay ?? 0}"></label>
+        <label class="field"><span>Задержка OFF, мс</span><input id="set-laser-off-delay" type="number" min="0" max="5" step="0.1" value="${S.doc.settings.laserOffDelay ?? 0}"></label>
         <label class="field"><span>Старт X</span><input id="set-start-x" type="number" step="0.1" value="${S.doc.settings.startX ?? 0}"></label>
         <label class="field"><span>Старт Y</span><input id="set-start-y" type="number" step="0.1" value="${S.doc.settings.startY ?? 0}"></label>
       </div>
+      <label class="check" style="margin-top:8px"><input id="set-power-comp" type="checkbox" ${S.doc.settings.powerCompensation !== false ? 'checked' : ''}> Снижать мощность при реальном замедлении</label>
       <label class="check" style="margin-top:8px"><input id="set-return" type="checkbox" ${S.doc.settings.returnToOrigin !== false ? 'checked' : ''}> Возвращаться в начало после программы</label>
     </div>
     <div class="card">
@@ -2660,14 +2693,32 @@ function renderDocProperties(body) {
     });
   });
   bindChange('#set-laser-mode', (value) => commitDoc('Режим лазера', () => { S.doc.settings.laserMode = value === 'M3' ? 'M3' : 'M4'; }));
+  bindChange('#set-protocol', (value) => commitDoc('Постпроцессор', () => { S.doc.settings.protocol = ['grbl', 'fluidnc', 'lasergrbl', 'marlin', 'ruida'].includes(value) ? value : 'grbl'; }));
+  bindChange('#set-machine-name', (value) => commitDoc('Профиль станка', () => { S.doc.settings.machineName = String(value || 'GRBL станок').trim().slice(0, 80); }));
+  bindChange('#set-feed-x', (value) => commitDoc('Max feed X', () => { S.doc.settings.maxFeedX = clamp(numberValue(value, 3000), 1, 30000); }));
+  bindChange('#set-feed-y', (value) => commitDoc('Max feed Y', () => { S.doc.settings.maxFeedY = clamp(numberValue(value, 3000), 1, 30000); }));
   bindChange('#set-max-s', (value) => commitDoc('Максимум S', () => { S.doc.settings.maxS = clamp(Math.round(numberValue(value, 1000)), 1, 100000); }));
   bindChange('#set-rapid', (value) => commitDoc('Быстрый ход', () => { S.doc.settings.rapid = clamp(Math.round(numberValue(value, 6000)), 100, 30000); }));
+  bindChange('#set-acceleration', (value) => commitDoc('Ускорение', () => {
+    const acceleration = clamp(numberValue(value, 500), 1, 50000);
+    S.doc.settings.acceleration = acceleration;
+    S.doc.settings.accelerationX = acceleration;
+    S.doc.settings.accelerationY = acceleration;
+  }));
+  bindChange('#set-junction', (value) => commitDoc('Junction deviation', () => { S.doc.settings.junctionDeviation = clamp(numberValue(value, 0.01), 0, 1); }));
+  bindChange('#set-laser-on-delay', (value) => commitDoc('Задержка включения', () => { S.doc.settings.laserOnDelay = clamp(numberValue(value, 0), 0, 5); }));
+  bindChange('#set-laser-off-delay', (value) => commitDoc('Задержка выключения', () => { S.doc.settings.laserOffDelay = clamp(numberValue(value, 0), 0, 5); }));
   bindChange('#set-start-x', (value) => commitDoc('Стартовая точка', () => { S.doc.settings.startX = numberValue(value, 0); }));
   bindChange('#set-start-y', (value) => commitDoc('Стартовая точка', () => { S.doc.settings.startY = numberValue(value, 0); }));
   bindChange('#set-return', () => {});
   $('#set-return')?.addEventListener('change', (event) => {
     commitDoc('Возврат в начало', () => {
       S.doc.settings.returnToOrigin = event.target.checked;
+    });
+  });
+  $('#set-power-comp')?.addEventListener('change', (event) => {
+    commitDoc('Компенсация мощности', () => {
+      S.doc.settings.powerCompensation = event.target.checked;
     });
   });
   on($('#btn-estimate'), 'click', estimateTime);
@@ -3033,6 +3084,62 @@ function renderLayerEditor(body) {
       </div>
       <div class="tiny dim" style="margin-top:6px">Скорость — мм/мин, мощность — % от $30.</div>
     </div>
+    <div class="card">
+      <div class="card-title">Компенсация края и реза</div>
+      <div class="range-row">
+        <label>Overscan</label>
+        <input id="layer-overscan-range" type="range" min="0" max="10" step="0.1" value="${layer.overscan ?? 0}">
+        <input id="layer-overscan" type="number" min="0" max="10" step="0.1" value="${layer.overscan ?? 0}">
+      </div>
+      <div class="range-row">
+        <label>Kerf</label>
+        <input id="layer-kerf-range" type="range" min="0" max="0.5" step="0.01" value="${layer.kerf ?? 0}">
+        <input id="layer-kerf" type="number" min="0" max="0.5" step="0.01" value="${layer.kerf ?? 0}">
+      </div>
+      <label class="field" style="margin-top:7px"><span>Режим kerf</span>
+        <select id="layer-kerf-mode">
+          <option value="compensation" ${(layer.kerfMode || 'compensation') === 'compensation' ? 'selected' : ''}>Автокомпенсация реза</option>
+          <option value="designer" ${layer.kerfMode === 'designer' ? 'selected' : ''}>Дизайнерский отступ</option>
+          <option value="none" ${layer.kerfMode === 'none' ? 'selected' : ''}>Не применять</option>
+        </select>
+      </label>
+      <div class="range-row" style="margin-top:7px">
+        <label>Мощность в углу, %</label>
+        <input id="layer-corner-range" type="range" min="0" max="100" step="1" value="${layer.cornerPower ?? 30}">
+        <input id="layer-corner" type="number" min="0" max="100" step="1" value="${layer.cornerPower ?? 30}">
+      </div>
+      <div class="tiny dim" style="margin-top:6px">Kerf смещает внешние контуры наружу и отверстия внутрь. Overscan задаёт выезд для растра в мм.</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Bridge / перемычки</div>
+      <label class="check"><input id="layer-tabs" type="checkbox" ${layer.tabsEnabled ? 'checked' : ''}> Добавлять перемычки на замкнутых контурах</label>
+      <div class="range-row" style="margin-top:7px">
+        <label>Количество</label>
+        <input id="layer-tabs-count-range" type="range" min="2" max="6" step="1" value="${layer.tabsCount ?? 3}">
+        <input id="layer-tabs-count" type="number" min="2" max="6" step="1" value="${layer.tabsCount ?? 3}">
+      </div>
+      <div class="range-row">
+        <label>Ширина, мм</label>
+        <input id="layer-tabs-width-range" type="range" min="0.2" max="3" step="0.1" value="${layer.tabsWidth ?? 1}">
+        <input id="layer-tabs-width" type="number" min="0.2" max="3" step="0.1" value="${layer.tabsWidth ?? 1}">
+      </div>
+      <div class="tiny dim" style="margin-top:6px">Лазер выключается на участке перемычки; детали остаются на листе до последнего прохода.</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Многопроходный рез</div>
+      <div class="range-row">
+        <label>Z-shift, мм</label>
+        <input id="layer-z-range" type="range" min="0" max="10" step="0.01" value="${layer.zStep ?? 0}">
+        <input id="layer-z" type="number" min="0" max="10" step="0.01" value="${layer.zStep ?? 0}">
+      </div>
+      <div class="range-row">
+        <label>Пауза, с</label>
+        <input id="layer-pass-pause-range" type="range" min="0" max="60" step="0.1" value="${layer.passPause ?? 0}">
+        <input id="layer-pass-pause" type="number" min="0" max="60" step="0.1" value="${layer.passPause ?? 0}">
+      </div>
+      <label class="check" style="margin-top:8px"><input id="layer-power-ramp" type="checkbox" ${layer.powerRamp ? 'checked' : ''}> Плавно нарастать мощность по проходам</label>
+      <div class="tiny dim" style="margin-top:6px">Z-shift используется только если станок поддерживает управляющие Z-команды.</div>
+    </div>
     <div class="card" ${layer.mode === 'fill' ? '' : 'style="opacity:.75"'}>
       <div class="card-title">Заливка</div>
       <div class="range-row">
@@ -3087,6 +3194,16 @@ function renderLayerEditor(body) {
   bindLiveRange('#layer-passes-range', '#layer-passes', (value) => clamp(Math.round(numberValue(value, layer.passes)), 1, 30), (value) => { layer.passes = value; }, 'Проходы');
   bindLiveRange('#layer-interval-range', '#layer-interval', (value) => clamp(numberValue(value, layer.interval), 0.02, 1), (value) => { layer.interval = value; }, 'Интервал');
   bindLiveRange('#layer-angle-range', '#layer-angle', (value) => clamp(numberValue(value, layer.angle), 0, 180), (value) => { layer.angle = value; }, 'Угол');
+  bindLiveRange('#layer-overscan-range', '#layer-overscan', (value) => clamp(numberValue(value, 0), 0, 10), (value) => { layer.overscan = value; }, 'Overscan');
+  bindLiveRange('#layer-kerf-range', '#layer-kerf', (value) => clamp(numberValue(value, 0), 0, 0.5), (value) => { layer.kerf = value; }, 'Kerf');
+  bindLiveRange('#layer-corner-range', '#layer-corner', (value) => clamp(Math.round(numberValue(value, 30)), 0, 100), (value) => { layer.cornerPower = value; }, 'Мощность в углу');
+  bindLiveRange('#layer-tabs-count-range', '#layer-tabs-count', (value) => clamp(Math.round(numberValue(value, 3)), 2, 6), (value) => { layer.tabsCount = value; }, 'Количество перемычек');
+  bindLiveRange('#layer-tabs-width-range', '#layer-tabs-width', (value) => clamp(numberValue(value, 1), 0.2, 3), (value) => { layer.tabsWidth = value; }, 'Ширина перемычки');
+  on($('#layer-tabs'), 'change', (event) => commitDoc('Перемычки', () => { layer.tabsEnabled = event.target.checked; }));
+  bindLiveRange('#layer-z-range', '#layer-z', (value) => clamp(numberValue(value, 0), 0, 10), (value) => { layer.zStep = value; }, 'Z-shift');
+  bindLiveRange('#layer-pass-pause-range', '#layer-pass-pause', (value) => clamp(numberValue(value, 0), 0, 60), (value) => { layer.passPause = value; }, 'Пауза');
+  on($('#layer-power-ramp'), 'change', (event) => commitDoc('Ramp мощности', () => { layer.powerRamp = event.target.checked; }));
+  bindChange('#layer-kerf-mode', (value) => commitDoc('Режим kerf', () => { layer.kerfMode = ['compensation', 'designer', 'none'].includes(value) ? value : 'compensation'; }));
   on($('#layer-outline'), 'change', (event) => commitDoc('Обводка заливки', () => { layer.outline = event.target.checked; }));
   on($('#layer-materials'), 'click', () => setTab('materials'));
   on($('#layer-delete-btn'), 'click', () => deleteLayer(layer.id));
@@ -3764,6 +3881,50 @@ function openTextDialog(existing = null, atWorld = null) {
   });
 }
 
+function openCalibrationDialog() {
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <p>Создаст отдельный проект с тестовыми элементами. Результат можно сохранить как проект или экспортировать в SVG/G-code.</p>
+    <label class="field"><span>Тип теста</span>
+      <select id="calibration-type">
+        <option value="power-speed">Матрица мощность × скорость</option>
+        <option value="kerf">Тест щели kerf</option>
+      </select>
+    </label>
+    <div class="form-grid" style="margin-top:8px">
+      <label class="field"><span>Мощность мин., %</span><input id="calibration-power-min" type="number" min="1" max="100" value="20"></label>
+      <label class="field"><span>Мощность макс., %</span><input id="calibration-power-max" type="number" min="1" max="100" value="100"></label>
+      <label class="field"><span>Скорость мин., мм/мин</span><input id="calibration-speed-min" type="number" min="10" max="10000" value="300"></label>
+      <label class="field"><span>Скорость макс., мм/мин</span><input id="calibration-speed-max" type="number" min="10" max="10000" value="1800"></label>
+    </div>
+    <div class="dialog-note">Для точной калибровки сначала проверьте фокус и используйте тот же материал и толщину листа.</div>`;
+  openModal({
+    title: 'Калибровочная тест-карта',
+    body,
+    buttons: [
+      { label: 'Отмена', kind: 'ghost' },
+      {
+        label: 'Создать',
+        kind: 'accent',
+        onClick: async ({ body: content }) => {
+          const type = content.querySelector('#calibration-type')?.value;
+          const powerMin = clamp(numberValue(content.querySelector('#calibration-power-min')?.value, 20), 1, 100);
+          const powerMax = clamp(numberValue(content.querySelector('#calibration-power-max')?.value, 100), 1, 100);
+          const speedMin = clamp(numberValue(content.querySelector('#calibration-speed-min')?.value, 300), 10, 10000);
+          const speedMax = clamp(numberValue(content.querySelector('#calibration-speed-max')?.value, 1800), 10, 10000);
+          const powerValues = [powerMin, Math.round((powerMin + powerMax) / 2), powerMax];
+          const speedValues = [speedMin, Math.round((speedMin + speedMax) / 2), speedMax];
+          const doc = type === 'kerf'
+            ? createKerfTestDoc({ speed: speedMin, power: powerMin })
+            : createPowerSpeedCalibrationDoc({ powerValues, speedValues });
+          resetProject(doc, { dirty: true });
+          toast('Тест-карта создана', 'ok', doc.name);
+        },
+      },
+    ],
+  });
+}
+
 function openWorkareaDialog() {
   const body = document.createElement('div');
   body.innerHTML = `
@@ -3849,7 +4010,7 @@ function openAbout() {
     body: `
       <div style="display:flex;gap:14px;align-items:center;margin-bottom:12px">
         <span>${LOGO}</span>
-        <div><div style="font-size:16px;font-weight:600">LUCH 2.0</div><div class="dim tiny">бесплатный редактор для лазерной резки и гравировки</div></div>
+        <div><div style="font-size:16px;font-weight:600">LUCH 2.1</div><div class="dim tiny">бесплатный редактор для лазерной резки и гравировки</div></div>
       </div>
       <p>Локальное приложение для подготовки макетов и G-code под GRBL-станки. Без подписки и облака: все файлы остаются на компьютере.</p>
       <p class="tiny dim">Поддерживается импорт SVG, DXF и растровых изображений; слои с мощностью, скоростью, проходами и заливкой; булевы операции; предпросмотр; отправка по Web Serial.</p>
@@ -3934,6 +4095,7 @@ function fileMenuItems() {
     { label: 'Экспорт G-code…', icon: 'device', action: exportGcodeFile },
     { label: 'Экспорт SVG…', icon: 'pen', action: exportSvgFile },
     { separator: true },
+    { label: 'Калибровочная тест-карта…', icon: 'grid', action: openCalibrationDialog },
     { label: 'Параметры стола…', icon: 'settings', action: openWorkareaDialog },
   ];
 }
@@ -4750,7 +4912,11 @@ async function exportGcodeFile() {
       toast('Нет траекторий для экспорта', 'info', 'Проверьте слои и объекты.');
       return;
     }
-    const text = serializePlan(plan, S.doc);
+    const rawText = serializePlan(plan, S.doc);
+    const text = postprocessGcode(rawText, S.doc.settings.protocol, {
+      header: S.doc.settings.postHeader,
+      footer: S.doc.settings.postFooter,
+    });
     const result = await saveTextPayload(text, {
       defaultName: `${safeName(S.doc.name, 'LUCH')}.nc`,
       title: 'Экспорт G-code',
@@ -5029,13 +5195,22 @@ async function sendProgramToDevice() {
       toast('Нет траекторий', 'info');
       return;
     }
-    const text = serializePlan(plan, S.doc);
+    const rawText = serializePlan(plan, S.doc);
+    const text = postprocessGcode(rawText, S.doc.settings.protocol, {
+      header: S.doc.settings.postHeader,
+      footer: S.doc.settings.postFooter,
+    });
+    const safety = analyzeJobSafety(plan, S.doc);
+    const warningHtml = safety.warnings.length
+      ? `<div class="dialog-note" style="border-color:var(--warn,#d97706);color:var(--warn,#d97706)">${safety.warnings.map((warning) => escapeHtml(warning)).join('<br>')}</div>`
+      : '<div class="dialog-note">Проверки безопасности: ошибок не обнаружено.</div>';
     const body = document.createElement('div');
     body.innerHTML = `<p>Программа будет отправлена на подключённый GRBL-станок.</p>
       <div class="stat-line"><span>Время (оценка)</span><b>${formatTime(plan.stats.seconds)}</b></div>
       <div class="stat-line"><span>Длина реза</span><b>${Math.round(plan.stats.cutLength)} мм</b></div>
       <div class="stat-line"><span>Строк G-code</span><b>${text.split('\n').length}</b></div>
       <div class="stat-line"><span>Мощность / режим</span><b>${S.doc.settings.laserMode}</b></div>
+      ${warningHtml}
       <div class="dialog-note">Убедитесь, что материал и фокус настроены, крышка закрыта, а аварийная кнопка доступна.</div>`;
     openModal({
       title: 'Отправить программу?',
@@ -5675,7 +5850,7 @@ function initialize() {
   }
   document.title = `${S.doc.name || 'Новый макет'} — LUCH`;
   window.__LUCH__ = {
-    version: '2.0.0',
+    version: '2.1.0',
     state: S,
     get doc() {
       return S.doc;

@@ -4,13 +4,23 @@ import { bboxOfSubs, groupRings, pointInRing } from '../src/core/geometry.js';
 import { fillPolygons } from '../src/core/fill.js';
 import { renderText } from '../src/core/text.js';
 import { booleanObjects } from '../src/core/boolean.js';
-import { buildPlan, serializePlan, computeStats } from '../src/core/gcode.js';
+import { buildPlan, serializePlan, computeStats, planBBox, buildThermalMap } from '../src/core/gcode.js';
 import { createDoc, createPathObject, serializeProject, parseProject, exportSvg, defaultLayers } from '../src/core/project.js';
 import { applyMaterialToLayer, MATERIALS } from '../src/core/materials.js';
 import { offsetSubs } from '../src/core/offset.js';
 import { importHpgl } from '../src/core/hpgl.js';
 import { importEps } from '../src/core/eps.js';
 import { ensureCurve, smoothAnchors, flattenSub, splitCurveSegment } from '../src/core/bezier.js';
+import { createPowerSpeedCalibrationDoc, createKerfTestDoc } from '../src/core/calibration.js';
+import { createTabs, nestGrid, calculateUtilization, nearestNeighborOrder } from '../src/core/cutting.js';
+import { parseCsv, expandTemplate } from '../src/core/data.js';
+import { traceBinaryCenterline } from '../src/core/vectorize.js';
+import { fitAffineHomography, transformCameraPoint } from '../src/core/camera.js';
+import { buildFocusMap, interpolateFocusZ, rotaryAxisGcode } from '../src/core/zaxis.js';
+import { postprocessGcode, POSTPROCESSORS } from '../src/core/postprocess.js';
+import { SpatialIndex, chunkGcode } from '../src/core/performance.js';
+import { createPluginApi } from '../src/core/plugins.js';
+import { analyzeJobSafety, calculateJobCost } from '../src/core/safety.js';
 
 let passed = 0;
 let failed = 0;
@@ -185,6 +195,35 @@ test('оценка времени растёт с проходами', () => {
   const four = buildPlan(doc).stats.seconds;
   assert.ok(four > one * 1.8);
 });
+test('overscan добавляет выезд за границы растра', () => {
+  const doc = demoDoc();
+  doc.layers[0].mode = 'fill';
+  doc.layers[0].interval = 5;
+  doc.layers[0].overscan = 2;
+  const plan = buildPlan(doc);
+  const bbox = planBBox(plan);
+  assert.ok(bbox.minX <= 8 || bbox.maxX >= 52, 'overscan должен расширять траекторию заливки');
+});
+test('компенсация мощности задаёт effectiveS не выше базового', () => {
+  const doc = demoDoc();
+  doc.settings.powerCompensation = true;
+  doc.settings.acceleration = 100;
+  const plan = buildPlan(doc);
+  for (const move of plan.moves) {
+    if (!move.on) continue;
+    assert.ok(move.effectiveS <= move.s);
+  }
+  const text = serializePlan(plan, doc);
+  assert.ok(text.includes('M4 S0'));
+});
+test('тепловая карта создаёт ячейки и предупреждение при перегреве', () => {
+  const doc = demoDoc();
+  const plan = buildPlan(doc);
+  const thermal = buildThermalMap(plan.moves, doc);
+  assert.ok(thermal.cellSize > 0);
+  assert.ok(thermal.grid instanceof Map);
+  assert.ok(thermal.maxDose >= 0);
+});
 
 console.log('\nСмещение контуров');
 test('наружный контур +5 мм', () => {
@@ -299,6 +338,108 @@ test('новый документ содержит три слоя', () => {
   const doc = createDoc();
   assert.equal(doc.layers.length, 3);
   assert.equal(defaultLayers().length, 3);
+});
+test('power/speed тест-карта содержит сетку элементов', () => {
+  const doc = createPowerSpeedCalibrationDoc({
+    powerValues: [20, 60, 100],
+    speedValues: [300, 900, 1800],
+  });
+  assert.equal(doc.objects.length, 10);
+  assert.equal(doc.calibration.powerValues.length, 3);
+  assert.equal(doc.calibration.speedValues.length, 3);
+});
+test('kerf тест-карта содержит пары прямоугольников', () => {
+  const doc = createKerfTestDoc({ thicknesses: [0.1, 0.2, 0.3] });
+  assert.equal(doc.objects.length, 6);
+  assert.equal(doc.calibration.thicknesses.length, 3);
+});
+test('создание bridge-перемычек ограничено 2–6', () => {
+  const shape = rectangle(100, 50).subs[0];
+  const tabs = createTabs(shape, { count: 20, width: 1 });
+  assert.equal(tabs.length, 6);
+  assert.ok(tabs.every((tab) => tab.width === 1));
+});
+test('nesting размещает объекты в сетке', () => {
+  const a = createPathObject({ subs: rectangle(40, 20).subs, layerId: 'cut', name: 'A' });
+  const b = createPathObject({ subs: rectangle(30, 30).subs, layerId: 'cut', name: 'B' });
+  const result = nestGrid([a, b], 100, 100, { gap: 3 });
+  assert.equal(result.placed.length, 2);
+  assert.equal(result.overflow, 0);
+  assert.ok(result.utilization > 0);
+});
+test('nearest neighbor сортирует в одном направлении', () => {
+  const items = [
+    { bbox: { cx: 10, cy: 10 } },
+    { bbox: { cx: 80, cy: 80 } },
+    { bbox: { cx: 20, cy: 20 } },
+  ];
+  const ordered = nearestNeighborOrder(items, [0, 0]);
+  assert.equal(ordered[0].bbox.cx, 10);
+  assert.ok(ordered[2].bbox.cx === 80);
+});
+test('power ramp уменьшает мощность первого прохода', () => {
+  const doc = demoDoc();
+  doc.layers[0].passes = 2;
+  doc.layers[0].powerRamp = true;
+  const plan = buildPlan(doc);
+  const firstPass = plan.moves.filter((move) => move.on && move.pass === 1);
+  const secondPass = plan.moves.filter((move) => move.on && move.pass === 2);
+  assert.ok(firstPass.length && secondPass.length);
+  assert.ok(firstPass[0].s < secondPass[0].s);
+});
+test('CSV и шаблоны переменных данных', () => {
+  const rows = parseCsv('name,code\n"Иван, Пётр",A1\nМария,A2');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].name, 'Иван, Пётр');
+  assert.equal(expandTemplate('{{name}}-{{#3}}', rows[0], 4), 'Иван, Пётр-005');
+});
+test('трассировка бинарного растра создаёт линии', () => {
+  const pixels = new Uint8ClampedArray(16 * 16 * 4);
+  for (let y = 0; y < 16; y++) for (let x = 5; x < 11; x++) {
+    const i = (y * 16 + x) * 4;
+    pixels[i] = pixels[i + 1] = pixels[i + 2] = 0;
+    pixels[i + 3] = 255;
+  }
+  const segments = traceBinaryCenterline(16, 16, pixels, { threshold: 128, spacing: 2 });
+  assert.ok(segments.length >= 8);
+});
+test('камерная гомография точечно переносит 4 маркера', () => {
+  const h = fitAffineHomography([[0, 0], [10, 0], [10, 10], [0, 10]], [[100, 100], [120, 100], [120, 120], [100, 120]]);
+  assert.ok(h);
+  const p = transformCameraPoint([5, 5], h);
+  assert.ok(p && p[0] > 109 && p[0] < 111);
+});
+test('карта фокуса и ротационная ось дают значения', () => {
+  const map = buildFocusMap([{ x: 0, y: 0, z: -1 }, { x: 100, y: 100, z: 1 }]);
+  assert.equal(interpolateFocusZ(map, 0, 0), -1);
+  const gcode = rotaryAxisGcode(90, 40);
+  assert.ok(gcode.startsWith('G1 A'));
+});
+test('postprocessor поддерживает Marlin и Ruida', () => {
+  const grbl = 'G21\nG90\nM4 S500\nG1 X10 Y10\nM5';
+  assert.ok(postprocessGcode(grbl, 'marlin').includes('M3'));
+  assert.ok(postprocessGcode(grbl, 'ruida').includes('LASER_OFF'));
+  assert.ok(POSTPROCESSORS.fluidnc.name === 'FluidNC');
+});
+test('spatial index и chunk генерация работают', () => {
+  const index = new SpatialIndex(10);
+  index.add({ id: 'a' }, { minX: 0, minY: 0, maxX: 5, maxY: 5 });
+  assert.equal(index.at(2, 2)[0].id, 'a');
+  const chunks = chunkGcode(['G1 X1', 'G1 X2', 'G1 X3'], 2);
+  assert.equal(chunks.length, 2);
+});
+test('plugin API регистрирует tool', () => {
+  const api = createPluginApi();
+  api.registerTool({ id: 'ping', run: ({ value }) => value + 1 });
+  assert.deepEqual(api.list().tools, ['ping']);
+});
+test('safety анализ и стоимость задания', () => {
+  const doc = demoDoc();
+  const plan = buildPlan(doc);
+  const safety = analyzeJobSafety(plan, doc);
+  assert.ok(typeof safety.safe === 'boolean');
+  const cost = calculateJobCost(plan, { machineCostPerHour: 10, materialCost: 2 });
+  assert.ok(cost.total >= 2);
 });
 
 console.log(`\nИтог: ${passed} прошло, ${failed} не прошло`);

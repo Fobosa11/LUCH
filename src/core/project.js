@@ -27,6 +27,16 @@ export function defaultLayers() {
       interval: 0.1,
       angle: 0,
       outline: false,
+      kerf: 0,
+      kerfMode: 'compensation',
+      overscan: 0,
+      cornerPower: 30,
+      tabsEnabled: false,
+      tabsCount: 3,
+      tabsWidth: 1,
+      zStep: 0,
+      passPause: 0,
+      powerRamp: false,
       visible: true,
       output: true,
       note: '',
@@ -42,6 +52,10 @@ export function defaultLayers() {
       interval: 0.1,
       angle: 0,
       outline: false,
+      kerf: 0,
+      kerfMode: 'compensation',
+      overscan: 0,
+      cornerPower: 30,
       visible: true,
       output: true,
       note: '',
@@ -57,6 +71,10 @@ export function defaultLayers() {
       interval: 0.1,
       angle: 0,
       outline: false,
+      kerf: 0,
+      kerfMode: 'compensation',
+      overscan: 0,
+      cornerPower: 30,
       visible: true,
       output: true,
       note: '',
@@ -69,6 +87,20 @@ export function defaultSettings() {
     laserMode: 'M4',
     maxS: 1000,
     rapid: 6000,
+    acceleration: 500,
+    junctionDeviation: 0.01,
+    laserOnDelay: 0,
+    laserOffDelay: 0,
+    powerCompensation: true,
+    characterWindow: 127,
+    protocol: 'grbl',
+    postHeader: '',
+    postFooter: '',
+    machineName: 'GRBL станок',
+    maxFeedX: 3000,
+    maxFeedY: 3000,
+    accelerationX: 500,
+    accelerationY: 500,
     returnToOrigin: true,
     startX: 0,
     startY: 0,
@@ -166,6 +198,21 @@ export function normalizeDoc(input) {
   };
   doc.settings.snap = Math.max(0.1, numberOr(doc.settings.snap, 1));
   doc.settings.maxS = Math.max(1, Math.round(numberOr(doc.settings.maxS, 1000)));
+  doc.settings.rapid = Math.max(100, numberOr(doc.settings.rapid, 6000));
+  doc.settings.acceleration = Math.max(1, numberOr(doc.settings.acceleration, 500));
+  doc.settings.junctionDeviation = Math.max(0, numberOr(doc.settings.junctionDeviation, 0.01));
+  doc.settings.laserOnDelay = Math.max(0, Math.min(5, numberOr(doc.settings.laserOnDelay, 0)));
+  doc.settings.laserOffDelay = Math.max(0, Math.min(5, numberOr(doc.settings.laserOffDelay, 0)));
+  doc.settings.powerCompensation = doc.settings.powerCompensation !== false;
+  doc.settings.characterWindow = Math.max(20, Math.min(127, Math.round(numberOr(doc.settings.characterWindow, 127))));
+  doc.settings.protocol = ['grbl', 'fluidnc', 'lasergrbl', 'marlin', 'ruida'].includes(doc.settings.protocol) ? doc.settings.protocol : 'grbl';
+  doc.settings.postHeader = String(doc.settings.postHeader || '').slice(0, 2000);
+  doc.settings.postFooter = String(doc.settings.postFooter || '').slice(0, 2000);
+  doc.settings.machineName = String(doc.settings.machineName || 'GRBL станок').slice(0, 80);
+  doc.settings.maxFeedX = Math.max(1, numberOr(doc.settings.maxFeedX, 3000));
+  doc.settings.maxFeedY = Math.max(1, numberOr(doc.settings.maxFeedY, 3000));
+  doc.settings.accelerationX = Math.max(1, numberOr(doc.settings.accelerationX, doc.settings.acceleration));
+  doc.settings.accelerationY = Math.max(1, numberOr(doc.settings.accelerationY, doc.settings.acceleration));
   const layerIds = new Set(doc.layers.map((layer) => layer.id));
   for (const object of doc.objects) {
     if (!layerIds.has(object.layerId)) object.layerId = doc.layers[0].id;
@@ -188,6 +235,16 @@ function normalizeLayer(layer, index) {
     interval: Math.max(0.02, numberOr(layer.interval, 0.1)),
     angle: numberOr(layer.angle, 0),
     outline: Boolean(layer.outline),
+    kerf: Math.max(0, Math.min(0.5, numberOr(layer.kerf, 0))),
+    kerfMode: ['compensation', 'designer', 'none'].includes(layer.kerfMode) ? layer.kerfMode : 'compensation',
+    overscan: Math.max(0, Math.min(10, numberOr(layer.overscan, 0))),
+    cornerPower: Math.max(0, Math.min(100, numberOr(layer.cornerPower, 30))),
+    tabsEnabled: Boolean(layer.tabsEnabled),
+    tabsCount: Math.max(2, Math.min(6, Math.round(numberOr(layer.tabsCount, 3)))),
+    tabsWidth: Math.max(0.2, Math.min(3, numberOr(layer.tabsWidth, 1))),
+    zStep: Math.max(0, Math.min(10, numberOr(layer.zStep, 0))),
+    passPause: Math.max(0, Math.min(60, numberOr(layer.passPause, 0))),
+    powerRamp: Boolean(layer.powerRamp),
     visible: layer.visible !== false,
     output: layer.output !== false,
   };

@@ -11,8 +11,12 @@ export class LaserSerial {
     this.connected = false;
     this.closing = false;
     this.pollTimer = null;
+    this.outstandingBytes = 0;
+    this.inFlight = [];
     this.queue = [];
     this.outstanding = 0;
+    this.outstandingBytes = 0;
+    this.inFlight = [];
     this.window = 3;
     this.total = 0;
     this.sent = 0;
@@ -106,6 +110,8 @@ export class LaserSerial {
   handleLine(line) {
     if (line.startsWith('ok')) {
       this.outstanding = Math.max(0, this.outstanding - 1);
+      const completed = this.inFlight.shift();
+      if (completed) this.outstandingBytes = Math.max(0, this.outstandingBytes - completed.bytes);
       this.pump();
       return;
     }
@@ -217,6 +223,8 @@ export class LaserSerial {
     this.total = lines.length;
     this.sent = 0;
     this.outstanding = 0;
+    this.outstandingBytes = 0;
+    this.inFlight = [];
     this.aborted = false;
     this.paused = false;
     this.emitState('busy');
@@ -237,13 +245,21 @@ export class LaserSerial {
         this.connected &&
         !this.paused &&
         !this.aborted &&
-        this.outstanding < this.window &&
+        this.outstandingBytes < this.window &&
         this.queue.length &&
         this.writer
       ) {
         const line = this.queue.shift();
-        await this.writer.write(this.encoder.encode(`${line}\n`));
+        const payload = `${line}\n`;
+        const bytes = this.encoder.encode(payload).length;
+        if (this.outstandingBytes + bytes > this.window) {
+          this.queue.unshift(line);
+          break;
+        }
+        await this.writer.write(this.encoder.encode(payload));
         this.outstanding++;
+        this.outstandingBytes += bytes;
+        this.inFlight.push({ bytes });
         this.sent++;
         this.cb.onProgress?.({ sent: this.sent, total: this.total, line });
         if (this.sent % 200 === 0) this.log('send', `${this.sent} / ${this.total}`);
@@ -271,6 +287,8 @@ export class LaserSerial {
     this.total = 0;
     this.queue = [];
     this.outstanding = 0;
+    this.outstandingBytes = 0;
+    this.inFlight = [];
     resolve();
   }
 
@@ -280,6 +298,8 @@ export class LaserSerial {
     this.queue = [];
     this.total = 0;
     this.outstanding = 0;
+    this.outstandingBytes = 0;
+    this.inFlight = [];
     this.emitState('error', error.message);
     if (this.programReject) {
       const reject = this.programReject;
@@ -319,6 +339,8 @@ export class LaserSerial {
     this.queue = [];
     this.total = 0;
     this.outstanding = 0;
+    this.outstandingBytes = 0;
+    this.inFlight = [];
     try {
       await this.writeRaw('!');
       await this.writeRaw('M5\n');
@@ -367,6 +389,8 @@ export class LaserSerial {
     this.queue = [];
     this.total = 0;
     this.outstanding = 0;
+    this.outstandingBytes = 0;
+    this.inFlight = [];
     this.emitState('disconnected');
     this.log('ok', 'Порт закрыт');
   }
