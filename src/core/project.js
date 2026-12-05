@@ -206,7 +206,23 @@ function normalizeObject(object) {
     subs: Array.isArray(object.subs)
       ? object.subs
           .filter((s) => s && Array.isArray(s.pts) && s.pts.length >= 2)
-          .map((s) => ({ closed: Boolean(s.closed), pts: s.pts.map(([x, y]) => [Number(x), Number(y)]) }))
+          .map((s) => {
+            const subpath = {
+              closed: Boolean(s.closed),
+              pts: s.pts.map(([x, y]) => [Number(x), Number(y)]),
+            };
+            if (Array.isArray(s.curve?.anchors) && s.curve.anchors.length >= 2) {
+              subpath.curve = {
+                anchors: s.curve.anchors.map((point) => [Number(point?.[0]) || 0, Number(point?.[1]) || 0]),
+                handles: (s.curve.handles || []).slice(0, s.curve.anchors.length).map((handle) => ({
+                  in: [Number(handle?.in?.[0]) || 0, Number(handle?.in?.[1]) || 0],
+                  out: [Number(handle?.out?.[0]) || 0, Number(handle?.out?.[1]) || 0],
+                })),
+              };
+              while (subpath.curve.handles.length < subpath.curve.anchors.length) subpath.curve.handles.push({ in: [0, 0], out: [0, 0] });
+            }
+            return subpath;
+          })
       : [],
     hidden: Boolean(object.hidden),
     locked: Boolean(object.locked),

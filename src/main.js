@@ -29,6 +29,15 @@ import {
 import { IDENTITY, apply, invert, multiply, rotation, scaling, translation, matrixAngle } from './core/matrix.js';
 import { shapeSubs } from './core/shapes.js';
 import { renderText } from './core/text.js';
+import {
+  ensureCurve,
+  subAnchors,
+  rebake,
+  splitCurveSegment,
+  smoothAnchors,
+  straightenAnchors,
+  curveSegmentInfo,
+} from './core/bezier.js';
 import { importSvg } from './core/svg.js';
 import { importDxf } from './core/dxf.js';
 import { importHpgl } from './core/hpgl.js';
@@ -50,8 +59,8 @@ const AUTOSAVE_KEY = 'luch.autosave.v1';
 const TOOLS = [
   { id: 'select', label: 'Выбор', key: 'V', icon: 'cursor' },
   { id: 'node', label: 'Узлы', key: 'N', icon: 'nodes' },
-  { id: 'rect', label: 'Прямоугольник', key: 'R', icon: 'rect' },
-  { id: 'ellipse', label: 'Эллипс', key: 'E', icon: 'ellipse' },
+  { id: 'rect', label: 'Прямоугольник', key: '⇧R', icon: 'rect' },
+  { id: 'ellipse', label: 'Эллипс', key: '⇧E', icon: 'ellipse' },
   { id: 'star', label: 'Звезда', key: 'S', icon: 'star' },
   { id: 'line', label: 'Линия', key: 'L', icon: 'line' },
   { id: 'pen', label: 'Перо', key: 'P', icon: 'pen' },
@@ -83,6 +92,7 @@ const restored = loadAutosave();
 const S = {
   doc: restored || createDoc(),
   tool: 'select',
+  transformMode: 'all',
   selection: [],
   activeLayerId: (restored || null)?.layers?.[0]?.id || 'layer_cut',
   view: { scale: 2.2, ox: 120, oy: 360, initialized: false, autoFit: true },
@@ -733,6 +743,13 @@ function selectionHandles(bbox) {
   return { nw, n, ne, e, se, s, sw, w, rotate };
 }
 
+function selectionHandleSet() {
+  if (S.transformMode === 'move') return [];
+  if (S.transformMode === 'rotate') return ['rotate'];
+  if (S.transformMode === 'scale') return ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+  return ['rotate', 'nw', 'ne', 'se', 'sw', 'n', 'e', 's', 'w'];
+}
+
 function drawSelection() {
   if (S.nodeEdit || !S.selection.length) return;
   const bbox = selectionBBox(S.doc.objects, S.selection);
@@ -746,15 +763,19 @@ function drawSelection() {
   ctx.setLineDash([4, 3]);
   ctx.strokeRect(nw.x, nw.y, se.x - nw.x, se.y - nw.y);
   ctx.setLineDash([]);
-  ctx.strokeStyle = 'rgba(255, 157, 46, .5)';
-  ctx.beginPath();
-  ctx.moveTo(handles.n.x, handles.n.y);
-  ctx.lineTo(handles.rotate.x, handles.rotate.y);
-  ctx.stroke();
+  if (S.transformMode !== 'move') {
+    ctx.strokeStyle = 'rgba(255, 157, 46, .5)';
+    ctx.beginPath();
+    ctx.moveTo(handles.n.x, handles.n.y);
+    ctx.lineTo(handles.rotate.x, handles.rotate.y);
+    ctx.stroke();
+  }
   ctx.fillStyle = '#12161e';
   ctx.strokeStyle = '#ffb45c';
   ctx.lineWidth = 1.2;
-  for (const key of ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']) {
+  const allowed = selectionHandleSet();
+  for (const key of allowed) {
+    if (key === 'rotate') continue;
     const p = handles[key];
     const size = 6;
     ctx.beginPath();
@@ -762,10 +783,12 @@ function drawSelection() {
     ctx.fill();
     ctx.stroke();
   }
-  ctx.beginPath();
-  ctx.arc(handles.rotate.x, handles.rotate.y, 4.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
+  if (allowed.includes('rotate')) {
+    ctx.beginPath();
+    ctx.arc(handles.rotate.x, handles.rotate.y, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
   ctx.restore();
 }
 
@@ -822,7 +845,8 @@ function enterNodeEdit(object = null) {
 function nodeScreenPoints(object) {
   const result = [];
   object.subs.forEach((subpath, si) => {
-    subpath.pts.forEach(([x, y], pi) => {
+    const anchors = subAnchors(subpath);
+    anchors.forEach(([x, y], pi) => {
       const [wx, wy] = apply(object.m, x, y);
       result.push({ si, pi, key: nodeKey(si, pi), screen: worldToScreen(wx, wy), world: { x: wx, y: wy } });
     });
@@ -849,6 +873,50 @@ function segmentAtScreen(sx, sy) {
   let best = null;
   let bestDistance = 8;
   object.subs.forEach((subpath, si) => {
+    if (subpath.curve?.anchors?.length) {
+      const count = subpath.closed ? subpath.curve.anchors.length : subpath.curve.anchors.length - 1;
+      for (let index = 0; index < count; index++) {
+        const controls = curveSegmentInfo(subpath, index);
+        if (!controls) continue;
+        let prev = null;
+        for (let step = 0; step <= 24; step++) {
+          const t = step / 24;
+          const u = 1 - t;
+          const px = u * u * u * controls.p0[0] + 3 * u * u * t * controls.p1[0] + 3 * u * t * t * controls.p2[0] + t * t * t * controls.p3[0];
+          const py = u * u * u * controls.p0[1] + 3 * u * u * t * controls.p1[1] + 3 * u * t * t * controls.p2[1] + t * t * t * controls.p3[1];
+          const [wx, wy] = apply(object.m, px, py);
+          const current = worldToScreen(wx, wy);
+          if (prev) {
+            const dx = current.x - prev.screen.x;
+            const dy = current.y - prev.screen.y;
+            const len2 = dx * dx + dy * dy;
+            if (len2 > 1e-9) {
+              let localT = ((sx - prev.screen.x) * dx + (sy - prev.screen.y) * dy) / len2;
+              localT = Math.max(0, Math.min(1, localT));
+              const nx = prev.screen.x + localT * dx;
+              const ny = prev.screen.y + localT * dy;
+              const distance = Math.hypot(nx - sx, ny - sy);
+              if (distance < bestDistance) {
+                bestDistance = distance;
+                const tt = (prev.t + (t - prev.t) * localT);
+                const point = [prev.point[0] + (px - prev.point[0]) * localT, prev.point[1] + (py - prev.point[1]) * localT];
+                best = {
+                  si,
+                  index,
+                  t: tt,
+                  curve: true,
+                  world: { x: apply(object.m, point[0], point[1])[0], y: apply(object.m, point[0], point[1])[1] },
+                  screen: { x: nx, y: ny },
+                  local: point,
+                };
+              }
+            }
+          }
+          prev = { screen: current, t, point: [px, py] };
+        }
+      }
+      return;
+    }
     const count = subpath.closed ? subpath.pts.length : subpath.pts.length - 1;
     for (let index = 0; index < count; index++) {
       const a = subpath.pts[index];
@@ -868,7 +936,7 @@ function segmentAtScreen(sx, sy) {
       const distance = Math.hypot(px - sx, py - sy);
       if (distance < bestDistance) {
         bestDistance = distance;
-        best = { si, index, t, screen: { x: px, y: py }, world: { x: ax + (bx - ax) * t, y: ay + (by - ay) * t } };
+        best = { si, index, t, world: { x: ax + (bx - ax) * t, y: ay + (by - ay) * t }, screen: { x: px, y: py }, curve: false };
       }
     }
   });
@@ -881,6 +949,7 @@ function drawNodeEditor() {
   ctx.save();
   for (let si = 0; si < object.subs.length; si++) {
     const subpath = object.subs[si];
+    const anchors = subAnchors(subpath);
     const screen = subpath.pts.map(([x, y]) => {
       const [wx, wy] = apply(object.m, x, y);
       return worldToScreen(wx, wy);
@@ -893,8 +962,42 @@ function drawNodeEditor() {
     ctx.setLineDash([3, 3]);
     ctx.stroke();
     ctx.setLineDash([]);
-    for (let pi = 0; pi < screen.length; pi++) {
-      const p = screen[pi];
+
+    // Управляющие точки Безье для выбранных узлов.
+    if (subpath.curve) {
+      for (const key of selected) {
+        const { si: selectedSi, pi } = parseNodeKey(key);
+        if (selectedSi !== si) continue;
+        const anchor = anchors[pi];
+        if (!anchor) continue;
+        const handle = subpath.curve.handles[pi];
+        if (!handle) continue;
+        const anchorWorld = apply(object.m, anchor[0], anchor[1]);
+        const anchorScreen = worldToScreen(anchorWorld[0], anchorWorld[1]);
+        for (const type of ['in', 'out']) {
+          const offset = handle[type];
+          if (!offset || (!offset[0] && !offset[1])) continue;
+          const controlWorld = apply(object.m, anchor[0] + offset[0], anchor[1] + offset[1]);
+          const controlScreen = worldToScreen(controlWorld[0], controlWorld[1]);
+          ctx.strokeStyle = type === 'in' ? 'rgba(90, 209, 255, .8)' : 'rgba(255, 157, 46, .85)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(anchorScreen.x, anchorScreen.y);
+          ctx.lineTo(controlScreen.x, controlScreen.y);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(controlScreen.x, controlScreen.y, 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = type === 'in' ? '#5ad1ff' : '#ff9d2e';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(10,14,20,.9)';
+          ctx.stroke();
+        }
+      }
+    }
+
+    for (let pi = 0; pi < anchors.length; pi++) {
+      const [wx, wy] = apply(object.m, anchors[pi][0], anchors[pi][1]);
+      const p = worldToScreen(wx, wy);
       const key = nodeKey(si, pi);
       const isSelected = selected.has(key);
       const isStart = pi === 0;
@@ -922,6 +1025,12 @@ function drawNodeEditor() {
     ctx.arc(hover.screen.x, hover.screen.y, 4, 0, Math.PI * 2);
     ctx.fillStyle = 'rgba(255, 157, 46, .8)';
     ctx.fill();
+  } else if (hover?.type === 'handle') {
+    ctx.beginPath();
+    ctx.arc(hover.screen.x, hover.screen.y, 5, 0, Math.PI * 2);
+    ctx.strokeStyle = '#fff1d6';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
   }
   ctx.restore();
 }
@@ -931,7 +1040,34 @@ function toggleNodeSelection(key) {
   else S.nodeEdit.selected.add(key);
   requestDraw();
 }
-function beginNodeDrag(startWorld, screen) {
+function nodeHandleAtScreen(sx, sy) {
+  const object = nodeEditObject();
+  if (!object || !S.nodeEdit) return null;
+  let best = null;
+  let bestDistance = 8;
+  for (const key of S.nodeEdit.selected) {
+    const { si, pi } = parseNodeKey(key);
+    const subpath = object.subs[si];
+    if (!subpath?.curve) continue;
+    const anchor = subpath.curve.anchors[pi];
+    const handle = subpath.curve.handles[pi];
+    if (!anchor || !handle) continue;
+    for (const type of ['in', 'out']) {
+      const offset = handle[type];
+      if (!offset || (!offset[0] && !offset[1])) continue;
+      const [wx, wy] = apply(object.m, anchor[0] + offset[0], anchor[1] + offset[1]);
+      const screen = worldToScreen(wx, wy);
+      const distance = Math.hypot(screen.x - sx, screen.y - sy);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = { si, pi, type, screen, key };
+      }
+    }
+  }
+  return best;
+}
+
+function beginNodeDrag(startWorld, screen, handleInfo = null) {
   const object = nodeEditObject();
   if (!object || !S.nodeEdit.selected.size) return;
   S.nodeDrag = {
@@ -940,7 +1076,10 @@ function beginNodeDrag(startWorld, screen) {
     startLocal: screenToLocal(object, startWorld),
     before: cloneDoc(),
     snapshot: object.subs.map((subpath) => subpath.pts.map((p) => p.slice())),
+    anchorSnapshot: object.subs.map((subpath) => subAnchors(subpath).map((p) => p.slice())),
+    handleSnapshot: object.subs.map((subpath) => (subpath.curve?.handles || []).map((handle) => ({ in: [...handle.in], out: [...handle.out] }))),
     keys: [...S.nodeEdit.selected],
+    handle: handleInfo,
     changed: false,
   };
 }
@@ -949,7 +1088,7 @@ function screenToLocal(object, world) {
   const [x, y] = apply(inv, world.x, world.y);
   return { x, y };
 }
-function updateNodeDrag(world, altKey) {
+function updateNodeDrag(world, altKey, shiftKey = false) {
   const drag = S.nodeDrag;
   const object = nodeEditObject();
   if (!drag || !object || drag.objectId !== object.id) return;
@@ -959,13 +1098,40 @@ function updateNodeDrag(world, altKey) {
     target = { x: Math.round(target.x / grid) * grid, y: Math.round(target.y / grid) * grid };
   }
   const local = screenToLocal(object, target);
+
+  if (drag.handle) {
+    const { si, pi, type } = drag.handle;
+    const subpath = object.subs[si];
+    if (!subpath?.curve) return;
+    const anchor = subpath.curve.anchors[pi];
+    if (!anchor) return;
+    const offset = [local.x - anchor[0], local.y - anchor[1]];
+    subpath.curve.handles[pi][type] = offset;
+    if (shiftKey) {
+      const opposite = type === 'in' ? 'out' : 'in';
+      subpath.curve.handles[pi][opposite] = [-offset[0], -offset[1]];
+    }
+    rebake(subpath);
+    drag.changed = Math.hypot(offset[0], offset[1]) > 1e-9;
+    requestDraw();
+    updateSelectionReadout();
+    return;
+  }
+
   const dx = local.x - drag.startLocal.x;
   const dy = local.y - drag.startLocal.y;
   for (const key of drag.keys) {
     const { si, pi } = parseNodeKey(key);
-    const snapshot = drag.snapshot[si]?.[pi];
-    if (!snapshot) continue;
-    object.subs[si].pts[pi] = [snapshot[0] + dx, snapshot[1] + dy];
+    const subpath = object.subs[si];
+    const base = drag.anchorSnapshot[si]?.[pi];
+    if (!subpath || !base) continue;
+    const point = [base[0] + dx, base[1] + dy];
+    if (subpath.curve) {
+      subpath.curve.anchors[pi] = point;
+      rebake(subpath);
+    } else {
+      subpath.pts[pi] = point;
+    }
   }
   drag.changed = Math.abs(dx) > 1e-9 || Math.abs(dy) > 1e-9;
   requestDraw();
@@ -985,9 +1151,17 @@ function insertNodeAt(segment) {
   if (!object || !segment) return;
   const subpath = object.subs[segment.si];
   if (!subpath) return;
+  const before = cloneDoc();
+  if (subpath.curve) {
+    const result = splitCurveSegment(subpath, segment.index, segment.t);
+    if (!result) return;
+    pushUndo(before, 'Добавить узел');
+    S.nodeEdit.selected = new Set([nodeKey(segment.si, result.index)]);
+    afterChange();
+    return;
+  }
   const local = screenToLocal(object, segment.world);
   const insertAt = Math.min(segment.index + 1, subpath.pts.length);
-  const before = cloneDoc();
   subpath.pts.splice(insertAt, 0, [local.x, local.y]);
   pushUndo(before, 'Добавить узел');
   S.nodeEdit.selected = new Set([nodeKey(segment.si, insertAt)]);
@@ -999,26 +1173,33 @@ function addNodeAfterSelected() {
     toast('Выберите узел — новый будет вставлен после него', 'info');
     return;
   }
-  const additions = [];
-  for (const key of S.nodeEdit.selected) {
-    const { si, pi } = parseNodeKey(key);
+  const before = cloneDoc();
+  const sorted = [...S.nodeEdit.selected]
+    .map(parseNodeKey)
+    .sort((a, b) => b.si - a.si || b.pi - a.pi);
+  const newKeys = [];
+  for (const { si, pi } of sorted) {
     const subpath = object.subs[si];
     if (!subpath) continue;
+    if (subpath.curve) {
+      const result = splitCurveSegment(subpath, pi, 0.5);
+      if (result) newKeys.push(nodeKey(si, result.index));
+      continue;
+    }
     const nextIndex = subpath.closed ? (pi + 1) % subpath.pts.length : pi + 1;
     if (nextIndex >= subpath.pts.length) continue;
     const a = subpath.pts[pi];
     const b = subpath.pts[nextIndex];
-    additions.push({ si, index: pi + 1, point: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] });
+    subpath.pts.splice(pi + 1, 0, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+    newKeys.push(nodeKey(si, pi + 1));
   }
-  if (!additions.length) {
+  if (!newKeys.length) {
     toast('Некуда вставлять узел', 'info');
     return;
   }
-  additions.sort((a, b) => b.si - a.si || b.index - a.index);
-  commitDoc('Добавить узлы', () => {
-    S.nodeEdit.selected = new Set();
-    for (const addition of additions) object.subs[addition.si].pts.splice(addition.index, 0, addition.point);
-  });
+  pushUndo(before, 'Добавить узлы');
+  S.nodeEdit.selected = new Set(newKeys);
+  afterChange();
 }
 function deleteSelectedNodes() {
   const object = nodeEditObject();
@@ -1034,8 +1215,15 @@ function deleteSelectedNodes() {
   for (const [si, indexes] of bySub) {
     const subpath = object.subs[si];
     if (!subpath) continue;
-    for (const pi of [...indexes].sort((a, b) => b - a)) subpath.pts.splice(pi, 1);
-    if (subpath.pts.length < (subpath.closed ? 3 : 2)) removeSubs.add(si);
+    for (const pi of [...indexes].sort((a, b) => b - a)) {
+      if (subpath.curve) {
+        subpath.curve.anchors.splice(pi, 1);
+        subpath.curve.handles.splice(pi, 1);
+      }
+      subpath.pts.splice(pi, 1);
+    }
+    if (subpath.curve) rebake(subpath);
+    if ((subpath.curve?.anchors || subpath.pts).length < (subpath.closed ? 3 : 2)) removeSubs.add(si);
   }
   object.subs = object.subs.filter((_, index) => !removeSubs.has(index));
   S.nodeEdit.selected = new Set();
@@ -1057,11 +1245,57 @@ function nudgeSelectedNodes(dx, dy) {
   commitDoc('Сдвиг узлов', () => {
     for (const key of S.nodeEdit.selected) {
       const { si, pi } = parseNodeKey(key);
-      const point = object.subs[si]?.pts[pi];
+      const subpath = object.subs[si];
+      const points = subpath?.curve?.anchors || subpath?.pts;
+      const point = points?.[pi];
       if (point) {
         point[0] += localDx;
         point[1] += localDy;
       }
+      if (subpath?.curve) rebake(subpath);
+    }
+  });
+}
+
+function smoothSelectedNodes() {
+  const object = nodeEditObject();
+  if (!object) return;
+  const bySub = new Map();
+  for (const key of S.nodeEdit.selected) {
+    const { si, pi } = parseNodeKey(key);
+    if (!bySub.has(si)) bySub.set(si, []);
+    bySub.get(si).push(pi);
+  }
+  if (!bySub.size) {
+    toast('Выберите один или несколько узлов', 'info');
+    return;
+  }
+  commitDoc('Сгладить узлы (Безье)', () => {
+    for (const [si, indices] of bySub) {
+      const subpath = object.subs[si];
+      if (!subpath) continue;
+      ensureCurve(subpath);
+      smoothAnchors(subpath, indices);
+    }
+  });
+  toast('Узлы сглажены', 'ok', 'Теперь можно тянуть управляющие точки Безье.');
+}
+
+function lineSelectedNodes() {
+  const object = nodeEditObject();
+  if (!object) return;
+  const bySub = new Map();
+  for (const key of S.nodeEdit.selected) {
+    const { si, pi } = parseNodeKey(key);
+    if (!bySub.has(si)) bySub.set(si, []);
+    bySub.get(si).push(pi);
+  }
+  if (!bySub.size) return;
+  commitDoc('Узлы в линию', () => {
+    for (const [si, indices] of bySub) {
+      const subpath = object.subs[si];
+      if (!subpath?.curve) continue;
+      straightenAnchors(subpath, indices);
     }
   });
 }
@@ -1080,6 +1314,7 @@ function setSelectedSubpathClosed(closed) {
       if (!subpath) continue;
       if (closed && subpath.pts.length >= 3) subpath.closed = true;
       if (!closed) subpath.closed = false;
+      if (subpath.curve) rebake(subpath);
     }
     S.nodeEdit.selected = new Set();
   });
@@ -1092,7 +1327,7 @@ function handleAt(sx, sy) {
   const bbox = selectionBBox(S.doc.objects, S.selection);
   if (!bbox) return null;
   const handles = selectionHandles(bbox);
-  for (const key of ['rotate', 'nw', 'ne', 'se', 'sw', 'n', 'e', 's', 'w']) {
+  for (const key of selectionHandleSet()) {
     const p = handles[key];
     if (Math.hypot(p.x - sx, p.y - sy) <= 7.5) return key;
   }
@@ -1507,6 +1742,12 @@ function onPointerDown(event) {
       toast('Выберите векторный объект для правки узлов', 'info');
       return;
     }
+    const handle = nodeHandleAtScreen(p.x, p.y);
+    if (handle) {
+      beginNodeDrag(world, p, handle);
+      requestDraw();
+      return;
+    }
     const node = nodeAtScreen(p.x, p.y);
     if (node) {
       if (event.shiftKey) toggleNodeSelection(node.key);
@@ -1644,15 +1885,16 @@ function onPointerMove(event) {
   updatePointer(p, world, false);
 
   if (S.nodeDrag) {
-    updateNodeDrag(world, event.altKey);
+    updateNodeDrag(world, event.altKey, event.shiftKey);
     return;
   }
 
   if (S.tool === 'node' && S.nodeEdit && !S.drag) {
-    const node = nodeAtScreen(p.x, p.y);
-    const segment = node ? null : segmentAtScreen(p.x, p.y);
-    S.nodeHover = node ? { type: 'node', ...node } : segment ? { type: 'segment', ...segment } : null;
-    canvas.style.cursor = node ? 'move' : segment ? 'copy' : 'default';
+    const handle = nodeHandleAtScreen(p.x, p.y);
+    const node = handle ? null : nodeAtScreen(p.x, p.y);
+    const segment = handle || node ? null : segmentAtScreen(p.x, p.y);
+    S.nodeHover = handle ? { type: 'handle', ...handle } : node ? { type: 'node', ...node } : segment ? { type: 'segment', ...segment } : null;
+    canvas.style.cursor = handle ? 'grab' : node ? 'move' : segment ? 'copy' : 'default';
     requestDraw();
     return;
   }
@@ -2188,7 +2430,8 @@ function renderToolOptions() {
   } else if (S.tool === 'offset') {
     html = `<div class="tool-opt-row dim">Выделите замкнутую фигуру и нажмите на неё — откроется наружный/внутренний контур</div>`;
   } else if (S.tool === 'select') {
-    html = `<div class="tool-opt-row dim">Shift — добавить · Alt — без привязки</div>`;
+    const modeHint = S.transformMode === 'move' ? 'W — перенос' : S.transformMode === 'rotate' ? 'E — поворот' : S.transformMode === 'scale' ? 'R — масштаб' : 'W — перенос · E — поворот · R — масштаб';
+    html = `<div class="tool-opt-row dim">${modeHint} · Shift — добавить · Alt — без привязки</div>`;
   } else if (S.tool === 'pen') {
     html = `<div class="tool-opt-row dim">Клик — точка · Enter — готово · Esc — отмена</div>`;
   } else if (S.tool === 'text') {
@@ -2219,6 +2462,11 @@ function setTool(tool) {
     if (tool === 'image') importImageAt(null);
     if (tool === 'offset') openOffsetDialog();
     if (tool === 'node') enterNodeEdit();
+    if (tool === 'select' && S.transformMode !== 'all') {
+      S.transformMode = 'all';
+      renderToolOptions();
+      requestDraw();
+    }
     return;
   }
   if (S.pen) cancelPen();
@@ -2228,6 +2476,7 @@ function setTool(tool) {
     S.nodeDrag = null;
     S.nodeHover = null;
   }
+  S.transformMode = 'all';
   S.tool = tool;
   renderTools();
   renderToolOptions();
@@ -2242,6 +2491,19 @@ function setTool(tool) {
   if (tool === 'offset') openOffsetDialog();
   renderSelectionUi();
   requestDraw();
+}
+
+function setTransformMode(mode) {
+  S.tool = 'select';
+  S.nodeEdit = null;
+  S.nodeDrag = null;
+  S.transformMode = ['move', 'rotate', 'scale'].includes(mode) ? mode : 'all';
+  renderTools();
+  renderToolOptions();
+  renderSelectionUi();
+  requestDraw();
+  const labels = { move: 'Перенос: тяните объект или выделение', rotate: 'Поворот: тяните круглую ручку', scale: 'Масштаб: тяните угловые/боковые ручки', all: 'Все ручки' };
+  toast(labels[S.transformMode], 'info');
 }
 
 function renderLayers() {
@@ -2488,8 +2750,10 @@ function renderObjectProperties(body, object) {
         <button id="node-delete" class="btn ghost">Удалить узел</button>
         <button id="node-close" class="btn ghost">Замкнуть</button>
         <button id="node-open" class="btn ghost">Разомкнуть</button>
+        <button id="node-smooth" class="btn ghost">Сгладить (Безье)</button>
+        <button id="node-line" class="btn ghost">В линию</button>
       </div>
-      <div class="tiny dim" style="margin-top:6px">Двойной клик по линии добавляет узел. Delete удаляет выбранные. Shift — несколько узлов.</div>
+      <div class="tiny dim" style="margin-top:6px">Двойной клик по линии добавляет узел. Delete удаляет выбранные. Shift — несколько узлов. У выбранного узла после «Сгладить» появляются управляющие точки Безье: тяните голубую/оранжевую точку.</div>
       <button id="node-done" class="btn accent" style="width:100%;margin-top:7px">Готово</button>
     </div>` : ''}
     <div class="card">
@@ -2598,6 +2862,8 @@ function renderObjectProperties(body, object) {
     on($('#node-delete'), 'click', deleteSelectedNodes);
     on($('#node-close'), 'click', () => setSelectedSubpathClosed(true));
     on($('#node-open'), 'click', () => setSelectedSubpathClosed(false));
+    on($('#node-smooth'), 'click', () => smoothSelectedNodes());
+    on($('#node-line'), 'click', () => lineSelectedNodes());
     on($('#node-done'), 'click', () => {
       S.nodeEdit = null;
       setTool('select');
@@ -3550,10 +3816,13 @@ function openShortcuts() {
     wide: true,
     body: `
       <div class="kbd-list">
-        <div class="kbd-row"><span>Выбор / фигуры</span><kbd>V R E S L P T I M</kbd></div>
+        <div class="kbd-row"><span>Выбор / перенос</span><kbd>V / W</kbd></div>
+        <div class="kbd-row"><span>Поворот / масштаб</span><kbd>E / R</kbd></div>
+        <div class="kbd-row"><span>Узлы / контур</span><kbd>N / O</kbd></div>
+        <div class="kbd-row"><span>Фигуры</span><kbd>⇧R ⇧E S L P T I M</kbd></div>
+        <div class="kbd-row"><span>Вписать стол</span><kbd>F или Ctrl+0</kbd></div>
         <div class="kbd-row"><span>Панорама</span><kbd>Пробел + ЛКМ</kbd></div>
         <div class="kbd-row"><span>Масштаб</span><kbd>Колесо</kbd></div>
-        <div class="kbd-row"><span>Вписать стол</span><kbd>Ctrl+0</kbd></div>
         <div class="kbd-row"><span>Масштаб 1:1</span><kbd>Ctrl+1</kbd></div>
         <div class="kbd-row"><span>Отменить / повторить</span><kbd>Ctrl+Z / Ctrl+Y</kbd></div>
         <div class="kbd-row"><span>Дублировать</span><kbd>Ctrl+D</kbd></div>
@@ -3565,6 +3834,7 @@ function openShortcuts() {
         <div class="kbd-row"><span>Сохранить проект</span><kbd>Ctrl+S</kbd></div>
         <div class="kbd-row"><span>Открыть проект</span><kbd>Ctrl+O</kbd></div>
         <div class="kbd-row"><span>Симуляция</span><kbd>Ctrl+P</kbd></div>
+        <div class="kbd-row"><span>Справка</span><kbd>F1 или /</kbd></div>
         <div class="kbd-row"><span>Отмена действия / выделения</span><kbd>Esc</kbd></div>
         <div class="kbd-row"><span>Привязка временно</span><kbd>Alt</kbd></div>
       </div>
@@ -4905,6 +5175,7 @@ function handleKeyDown(event) {
   }
   const ctrl = event.ctrlKey || event.metaKey;
   const key = event.key;
+  const code = event.code || '';
 
   if (key === 'F1') {
     event.preventDefault();
@@ -4913,68 +5184,69 @@ function handleKeyDown(event) {
   }
   if (ctrl) {
     const lower = key.toLowerCase();
-    if (lower === 'z') {
+    const isCtrlKey = (letter) => lower === letter || code === `Key${letter.toUpperCase()}`;
+    if (isCtrlKey('z')) {
       event.preventDefault();
       if (event.shiftKey) redo();
       else undo();
       return;
     }
-    if (lower === 'y') {
+    if (isCtrlKey('y')) {
       event.preventDefault();
       redo();
       return;
     }
-    if (lower === 'a') {
+    if (isCtrlKey('a')) {
       event.preventDefault();
       selectAllObjects();
       return;
     }
-    if (lower === 'd') {
+    if (isCtrlKey('d')) {
       event.preventDefault();
       duplicateSelection();
       return;
     }
-    if (lower === 'c') {
+    if (isCtrlKey('c')) {
       event.preventDefault();
       copySelection();
       return;
     }
-    if (lower === 'v') {
+    if (isCtrlKey('v')) {
       event.preventDefault();
       pasteClipboard();
       return;
     }
-    if (lower === 's') {
+    if (isCtrlKey('s')) {
       event.preventDefault();
       saveProject(event.shiftKey);
       return;
     }
-    if (lower === 'o') {
+    if (isCtrlKey('o')) {
       event.preventDefault();
       openProjectFile();
       return;
     }
-    if (lower === 'n') {
+    if (isCtrlKey('n')) {
       event.preventDefault();
       newProject();
       return;
     }
-    if (lower === 'p') {
+    if (isCtrlKey('p')) {
       event.preventDefault();
       startPreview();
       return;
     }
-    if (lower === 'e') {
+    if (isCtrlKey('e')) {
       event.preventDefault();
       exportGcodeFile();
       return;
     }
-    if (lower === '0') {
+    if (lower === '0' || code === 'Digit0' || code === 'Numpad0') {
       event.preventDefault();
       fitView(true);
       return;
     }
-    if (lower === '1') {
+    if (lower === '1' || code === 'Digit1' || code === 'Numpad1') {
       event.preventDefault();
       setZoom100();
       return;
@@ -5047,6 +5319,41 @@ function handleKeyDown(event) {
     }
     return;
   }
+  if (!ctrl && (key.toLowerCase() === 'f' || code === 'KeyF')) {
+    event.preventDefault();
+    fitView(true);
+    return;
+  }
+  if (!ctrl && (key === '/' || code === 'Slash')) {
+    event.preventDefault();
+    openShortcuts();
+    return;
+  }
+  if (!ctrl && !event.shiftKey && (key.toLowerCase() === 'w' || code === 'KeyW')) {
+    event.preventDefault();
+    setTransformMode('move');
+    return;
+  }
+  if (!ctrl && !event.shiftKey && (key.toLowerCase() === 'e' || code === 'KeyE')) {
+    event.preventDefault();
+    setTransformMode('rotate');
+    return;
+  }
+  if (!ctrl && !event.shiftKey && (key.toLowerCase() === 'r' || code === 'KeyR')) {
+    event.preventDefault();
+    setTransformMode('scale');
+    return;
+  }
+  if (!ctrl && event.shiftKey && (key.toLowerCase() === 'r' || code === 'KeyR')) {
+    event.preventDefault();
+    setTool('rect');
+    return;
+  }
+  if (!ctrl && event.shiftKey && (key.toLowerCase() === 'e' || code === 'KeyE')) {
+    event.preventDefault();
+    setTool('ellipse');
+    return;
+  }
   if (key === 'Enter') {
     if (S.pen) {
       finishPen(false);
@@ -5078,6 +5385,12 @@ function handleKeyDown(event) {
     else if (key === 'ArrowRight') nudgeSelection(step, 0);
     else if (key === 'ArrowUp') nudgeSelection(0, step);
     else if (key === 'ArrowDown') nudgeSelection(0, -step);
+    return;
+  }
+  const codeTools = { KeyV: 'select', KeyN: 'node', KeyS: 'star', KeyL: 'line', KeyP: 'pen', KeyT: 'text', KeyI: 'image', KeyO: 'offset', KeyM: 'measure' };
+  if (codeTools[code]) {
+    event.preventDefault();
+    setTool(codeTools[code]);
     return;
   }
   const tool = TOOLS.find((entry) => entry.key.toLowerCase() === key.toLowerCase());

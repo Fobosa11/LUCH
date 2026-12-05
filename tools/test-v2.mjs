@@ -66,6 +66,40 @@ await page.keyboard.press('Control+z');
 await page.waitForTimeout(400);
 check('undo возвращает узел', (await page.evaluate(() => window.__LUCH__.doc.objects[0].subs[0].pts.length)) === 5);
 
+// Безье
+await page.evaluate(() => {
+  const app = window.__LUCH__;
+  const object = app.doc.objects[0];
+  object.subs[0].curve = undefined;
+  object.subs[0].pts = [[0, 0], [50, 0], [50, 30], [0, 30]];
+  app.select([object.id]);
+  app.setTool('node');
+});
+await page.waitForTimeout(300);
+await page.evaluate(() => { window.__LUCH__.state.nodeEdit.selected = new Set(['0:0']); window.__LUCH__.renderAll(); });
+await page.locator('#node-smooth').click();
+await page.waitForTimeout(400);
+const bezier = await page.evaluate(() => {
+  const sub = window.__LUCH__.doc.objects[0].subs[0];
+  return { anchors: sub.curve?.anchors?.length, handles: sub.curve?.handles?.length, pts: sub.pts.length };
+});
+check('Безье: сглаживание создаёт ручки', bezier.anchors === 4 && bezier.handles === 4 && bezier.pts > 10, JSON.stringify(bezier));
+
+// Kubik3D-клавиши
+await page.keyboard.press('w');
+await page.waitForTimeout(120);
+check('W — режим переноса', (await page.evaluate(() => window.__LUCH__.state.transformMode)) === 'move');
+await page.keyboard.press('e');
+await page.waitForTimeout(120);
+check('E — режим поворота', (await page.evaluate(() => window.__LUCH__.state.transformMode)) === 'rotate');
+await page.keyboard.press('r');
+await page.waitForTimeout(120);
+check('R — режим масштаба', (await page.evaluate(() => window.__LUCH__.state.transformMode)) === 'scale');
+await page.keyboard.press('Shift+r');
+await page.waitForTimeout(120);
+check('Shift+R — прямоугольник', (await page.evaluate(() => window.__LUCH__.state.tool)) === 'rect');
+await page.keyboard.press('v');
+
 // ── Контур ─────────────────────────────────────────────────
 await page.evaluate(() => {
   const app = window.__LUCH__;

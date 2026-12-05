@@ -10,6 +10,7 @@ import { applyMaterialToLayer, MATERIALS } from '../src/core/materials.js';
 import { offsetSubs } from '../src/core/offset.js';
 import { importHpgl } from '../src/core/hpgl.js';
 import { importEps } from '../src/core/eps.js';
+import { ensureCurve, smoothAnchors, flattenSub, splitCurveSegment } from '../src/core/bezier.js';
 
 let passed = 0;
 let failed = 0;
@@ -216,6 +217,39 @@ test('слишком большой внутренний отступ даёт �
   const shape = rectangle(20, 10);
   const result = offsetSubs(shape.subs, -20);
   assert.ok(result.error);
+});
+
+console.log('\nБезье-узлы');
+test('сглаживание создаёт управляющие точки и кривую', () => {
+  const shape = rectangle(40, 20);
+  const subpath = shape.subs[0];
+  ensureCurve(subpath);
+  smoothAnchors(subpath);
+  assert.ok(subpath.curve.handles.some((handle) => handle.out[0] !== 0 || handle.out[1] !== 0));
+  assert.ok(subpath.pts.length > subpath.curve.anchors.length);
+  assert.ok(flattenSub(subpath).length > 10);
+});
+test('разбиение кривой добавляет узел', () => {
+  const shape = rectangle(40, 20);
+  const subpath = shape.subs[0];
+  ensureCurve(subpath);
+  smoothAnchors(subpath);
+  const before = subpath.curve.anchors.length;
+  const result = splitCurveSegment(subpath, 0, 0.5);
+  assert.ok(result);
+  assert.equal(subpath.curve.anchors.length, before + 1);
+  assert.equal(subpath.curve.handles.length, before + 1);
+});
+test('кривая сохраняется в проекте', () => {
+  const doc = createDoc();
+  const shape = rectangle(40, 20);
+  const subpath = shape.subs[0];
+  ensureCurve(subpath);
+  smoothAnchors(subpath);
+  doc.objects.push(createPathObject({ subs: [subpath], layerId: doc.layers[0].id, name: 'Кривая' }));
+  const restored = parseProject(serializeProject(doc));
+  assert.ok(restored.objects[0].subs[0].curve);
+  assert.equal(restored.objects[0].subs[0].curve.anchors.length, subpath.curve.anchors.length);
 });
 
 console.log('\nHPGL / EPS');
